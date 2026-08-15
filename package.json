@@ -1,0 +1,30 @@
+{
+  "name": "relay",
+  "version": "0.1.0",
+  "description": "A coding-agent harness built from scratch: streaming, tools, permissions, compaction, sessions, sandboxing, and MCP extensibility.",
+  "main": "src/tui.tsx",
+  "license": "MIT",
+  "type": "module",
+  "scripts": {
+    "dev": "tsx src/tui.tsx",
+    "dev:cli": "tsx src/cli.ts",
+    "typecheck": "tsc --noEmit"
+  },
+  "dependencies": {
+    "@modelcontextprotocol/sdk": "^1.30.0",
+    "dotenv": "^17.4.2",
+    "ink": "^7.1.1",
+    "ink-text-input": "^6.0.0",
+    "openai": "^7.4.0",
+    "react": "^19.2.8"
+  },
+  "devDependencies": {
+    "@types/node": "^26.2.0",
+    "@types/react": "^19.2.18",
+    "tsx": "^4.23.12",
+    "typescript": "^7.0.2"
+  },
+  "allowScripts": {
+    "esbuild@0.28.2": true
+  }
+}
