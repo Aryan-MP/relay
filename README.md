@@ -2,9 +2,9 @@
 
 # Relay
 
-A coding-agent harness built from scratch: the same architecture underneath tools like Claude Code, Codex, and Cursor's agent mode, built up one real, working phase at a time against a live model API instead of copied from a framework.
+A coding-agent harness I built from scratch, to understand how tools like Claude Code, Codex, and Cursor's agent mode actually work underneath, one small, real, working phase at a time.
 
-Relay is a learning project first. Every mechanic in here (streaming, tool calling, permissions, context compaction, session persistence, sandboxing, MCP extensibility) was built by first understanding the concept, wiring the smallest version that works, and verifying it against real API traffic, not assumed from documentation.
+This is a learning project, and it still shows. Every mechanic in here (streaming, tool calling, permissions, context compaction, session persistence, sandboxing, MCP extensibility) I built by first understanding the concept, wiring the smallest version that works, and verifying it against real API traffic instead of assuming it from documentation.
 
 ## What's actually in here
 
