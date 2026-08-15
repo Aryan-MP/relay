@@ -1,4 +1,6 @@
-# ⚡ Relay
+<img src="assets/logo.svg" width="72" height="72" alt="Relay logo">
+
+# Relay
 
 A coding-agent harness built from scratch: the same architecture underneath tools like Claude Code, Codex, and Cursor's agent mode, built up one real, working phase at a time against a live model API instead of copied from a framework.
 
