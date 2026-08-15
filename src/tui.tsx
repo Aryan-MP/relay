@@ -209,7 +209,7 @@ function App() {
 
       {usage && (
         <Text color="gray" dimColor>
-          tokens — input: {usage.input} output: {usage.output} total: {usage.total}
+          tokens · input: {usage.input} output: {usage.output} total: {usage.total}
         </Text>
       )}
     </Box>

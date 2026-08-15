@@ -18,7 +18,7 @@ export interface EngineHooks {
 
 // The streaming helper's finalResponse() decorates function_call items with
 // a client-side `parsed_arguments` convenience field that the API itself
-// does not accept as input — echoing it back verbatim causes a 400 on the
+// does not accept as input. Echoing it back verbatim causes a 400 on the
 // next turn. Strip anything the API didn't put there before storing it.
 function sanitizeForHistory(item: any) {
   if (item && typeof item === "object" && "parsed_arguments" in item) {
@@ -29,7 +29,7 @@ function sanitizeForHistory(item: any) {
 }
 
 // Everything the loop needs to run a session, with no knowledge of how (or
-// whether) any of it gets rendered — the plain CLI and the ink TUI both
+// whether) any of it gets rendered. The plain CLI and the ink TUI both
 // drive this same class through EngineHooks + an Asker.
 export class Engine {
   private client: OpenAI;
@@ -60,7 +60,7 @@ export class Engine {
 
     if (this.history.length === 0) {
       // Working-directory-aware project instructions, injected once at the
-      // start of a fresh session — the harness's minimal stand-in for
+      // start of a fresh session, the harness's minimal stand-in for
       // CLAUDE.md.
       this.history.push({
         role: "developer",

@@ -15,7 +15,7 @@ if (engine.wasResumed) {
 
 const rl = readline.createInterface({ input: stdin, output: stdout });
 
-console.log("Relay — multi-turn chat with tools. Type 'exit' to quit. (--resume to continue the last session)\n");
+console.log("Relay: multi-turn chat with tools. Type 'exit' to quit. (--resume to continue the last session)\n");
 
 while (true) {
   const userText = await rl.question("you> ");

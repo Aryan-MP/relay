@@ -5,7 +5,7 @@ import type { ToolDef } from "./types.js";
 export interface McpConnection {
   tools: ToolDef[];
   // The stdio transport spawns a real child process for the server. Nothing
-  // kills it automatically — without calling this, the harness process
+  // kills it automatically. Without calling this, the harness process
   // never exits, because Node keeps the event loop alive as long as that
   // child's stdio pipes are open.
   close(): Promise<void>;
@@ -26,7 +26,7 @@ export async function loadMcpTools(command: string, args: string[]): Promise<Mcp
       strict: false,
       // The spec exposes annotations.readOnlyHint, but the spec itself also
       // warns clients not to make security decisions based on
-      // server-reported annotations — a malicious/buggy server could claim
+      // server-reported annotations. A malicious/buggy server could claim
       // readOnlyHint on a destructive tool. So every MCP tool goes through
       // the same permission gate as our own mutating tools, hint or not.
       readOnly: false,

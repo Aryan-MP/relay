@@ -1,4 +1,4 @@
-// A standalone MCP server. This file is never imported by the harness — it
+// A standalone MCP server. This file is never imported by the harness. It
 // runs as its own OS process, and the harness only ever talks to it over
 // stdio using the MCP protocol. That decoupling is the entire point of
 // Phase 10: the harness's registry can gain a tool without a single line of

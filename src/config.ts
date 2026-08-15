@@ -19,7 +19,7 @@ function readJsonIfExists(path: string): Partial<Settings> {
 }
 
 // User-level settings apply everywhere; project-level settings are scoped to
-// whatever directory the harness is run from, and win on conflict — the same
+// whatever directory the harness is run from, and win on conflict, the same
 // precedence Claude Code uses between ~/.claude and ./.claude.
 export function loadSettings(): Settings {
   const userSettings = readJsonIfExists(join(homedir(), ".harness", "settings.json"));

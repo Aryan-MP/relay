@@ -1,7 +1,7 @@
 export type Asker = (question: string) => Promise<string>;
 
 // Once the user says "always" for a tool, it's allowed for the rest of the
-// process — this is intentionally in-memory only, not persisted to disk.
+// process. This is intentionally in-memory only, not persisted to disk.
 const allowedThisSession = new Set<string>();
 
 // Lets project/user config pre-trust specific tools (e.g. write_file in a

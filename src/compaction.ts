@@ -1,6 +1,6 @@
 import type OpenAI from "openai";
 
-// Always keep the most recent items verbatim, uncompacted — the model needs
+// Always keep the most recent items verbatim, uncompacted. The model needs
 // the immediate exchange intact even after older context gets summarized.
 const KEEP_RECENT_ITEMS = 4;
 

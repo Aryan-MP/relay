@@ -32,7 +32,7 @@ export function findMostRecentSession(): SessionFile | null {
   return JSON.parse(readFileSync(join(SESSIONS_DIR, newest), "utf-8"));
 }
 
-// Called after every completed turn, not just on exit — a crash mid-session
+// Called after every completed turn, not just on exit. A crash mid-session
 // still leaves the last finished turn recoverable on disk.
 export function saveSession(session: SessionFile) {
   ensureDir();
