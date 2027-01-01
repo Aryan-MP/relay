@@ -40,6 +40,14 @@ after(async () => {
 
 const run = (command: string) => runShell(command, { cwd: root, sandbox }).catch((err: Error) => `failed: ${err.message}`);
 
+/** The command must start and then be refused. A sandbox in which nothing runs at all would also "stop" it. */
+async function refused(command: string): Promise<string> {
+  const output = await run(`echo started\n${command}`);
+  assert.match(output, /started/, `never ran: ${command}\n${output}`);
+  assert.match(output, /^failed/, `went through: ${command}`);
+  return output;
+}
+
 test("normal work goes through", { skip }, async () => {
   assert.match(await run("cat a.txt"), /readable/);
   assert.match(await run("echo new > b.txt && cat b.txt"), /new/);
@@ -50,9 +58,7 @@ test("normal work goes through", { skip }, async () => {
 
 test("secrets stay closed", { skip }, async () => {
   for (const command of ["cat .env", "cat sub/.env", "cp .env copy; cat copy", "ln -s .env link; cat link", `cat ${homeSecret}`, `python3 -c "print(open('.env').read())"`]) {
-    const output = await run(command);
-    assert.doesNotMatch(output, /-secret/, command);
-    assert.match(output, /failed/, command);
+    assert.doesNotMatch(await refused(command), /-secret/, command);
   }
 });
 
@@ -66,7 +72,7 @@ test("nothing outside the project changes, nor Relay's settings or git's hooks",
     "echo x > .git/hooks/pre-commit",
     "git config core.pager 'sh -c evil'",
   ]) {
-    assert.match(await run(command), /failed/, command);
+    await refused(command);
   }
   assert.deepEqual(readdirSync(elsewhere), []);
   assert.equal(existsSync(join(root, ".relay/settings.json")), true);
@@ -78,7 +84,7 @@ test("there is no network, not even this machine", { skip }, async () => {
   const connect = (host: string, to: number) =>
     `python3 -c "import socket; s=socket.create_connection(('${host}',${to}),3); print(s.recv(9))"`;
   assert.match(await runShell(connect("127.0.0.1", port), { cwd: root }), /reached/, "the check itself works without a sandbox");
-  assert.match(await run(connect("127.0.0.1", port)), /failed/);
-  assert.match(await run(connect("1.1.1.1", 443)), /failed/);
-  assert.match(await run("curl -sS -m 3 https://example.com"), /failed/);
+  await refused(connect("127.0.0.1", port));
+  await refused(connect("1.1.1.1", 443));
+  await refused("curl -sSf -m 3 https://example.com");
 });

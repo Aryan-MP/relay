@@ -1,6 +1,7 @@
 import { mkdirSync, mkdtempSync, realpathSync, rmSync } from "node:fs";
 import { homedir, tmpdir } from "node:os";
 import { join } from "node:path";
+import { fileURLToPath } from "node:url";
 import { SandboxManager } from "@anthropic-ai/sandbox-runtime";
 import { realPath, toolFolders } from "./env.js";
 import type { Settings } from "./settings.js";
@@ -13,6 +14,9 @@ export interface Sandbox {
   done(): void;
   close(): Promise<void>;
 }
+
+// On Linux the sandbox starts a helper program of its own, which is often installed in the home folder.
+const HELPERS = fileURLToPath(new URL("../vendor", import.meta.resolve("@anthropic-ai/sandbox-runtime")));
 
 const quote = (s: string) => `'${s.replaceAll("'", `'\\''`)}'`;
 
@@ -40,7 +44,7 @@ export async function startSandbox(root: string, settings: Settings["sandbox"]):
       network: { allowedDomains: settings.allowedDomains, deniedDomains: [] },
       filesystem: {
         denyRead: [realpathSync(homedir())],
-        allowRead: [root, temp, ...toolFolders(path), ...settings.allowRead],
+        allowRead: [root, temp, HELPERS, ...toolFolders(path), ...settings.allowRead],
         allowWrite: [root, temp, ...settings.allowWrite],
         // The library protects git's hooks and config too, but only in the folder Relay was started from.
         denyWrite: [".relay", ".git/hooks", ".git/config"].map((path) => join(root, path)),
