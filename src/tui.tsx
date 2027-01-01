@@ -46,8 +46,8 @@ function App({ options }: { options: EngineOptions }) {
   function onEvent(event: Event) {
     options.on?.(event);
     if (event.type === "text") return showLive(streamed.current + event.delta);
-    // What was streamed before a break is streamed again.
-    if (event.type === "retry") showLive("");
+    // What was streamed before a break, or before "this is too long", is streamed again.
+    if (event.type === "retry" || event.type === "warning") showLive("");
     if (event.type === "step" || event.type === "summarized") {
       const { usage } = event;
       setTotal((old) => ({ input: old.input + usage.input, cached: old.cached + usage.cached, output: old.output + usage.output }));

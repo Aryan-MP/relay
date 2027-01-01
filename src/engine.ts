@@ -1,7 +1,7 @@
 import { realpathSync } from "node:fs";
 import { homedir } from "node:os";
 import { sep } from "node:path";
-import { Budget, estimateTokens, newestPart, SUMMARY_REQUEST, withSummary } from "./context.js";
+import { Budget, estimateTokens, newestPart, shortenUnread, SUMMARY_REQUEST, withSummary } from "./context.js";
 import { dataDir, Journal } from "./journal.js";
 import { isTooLong, Model } from "./model.js";
 import { Permissions, type Asker, type Mode } from "./permissions.js";
@@ -195,11 +195,21 @@ export class Engine {
       } catch (err) {
         if (!isTooLong(err) || attempt > MAX_SHRINKS) throw err;
         // The budget is larger than the model's real limit, which the API doesn't tell. Lower it and make room.
-        this.budget.limit = Math.floor(Math.min(this.budget.limit, this.budget.used(this.journal.history)) * 0.6);
+        this.budget.limit = Math.max(this.smallestLimit(), Math.floor(Math.min(this.budget.limit, this.budget.used(this.journal.history)) * 0.6));
         this.emit({ type: "warning", text: `The model can't take this much. Going on with at most ${this.budget.limit} tokens; lower contextTokens in your settings.` });
         if (!this.clear(0) || this.budget.used(this.journal.history) > this.budget.limit) await this.summarize(signal);
       }
     }
+  }
+
+  /** What every request holds, whatever else is dropped: the instructions and the list of tools. */
+  private fixedTokens(): number {
+    return estimateTokens(this.journal.history.filter((item) => item.role === "developer")) + estimateTokens(this.schemas());
+  }
+
+  /** With less than this there is no room left to work in. */
+  private smallestLimit(): number {
+    return Math.ceil(this.fixedTokens() * 1.5);
   }
 
   private schemas() {
@@ -220,7 +230,9 @@ export class Engine {
     } catch {
       return answer("error: the arguments were not a JSON object");
     }
-    this.emit({ type: "call", id, name, args });
+    // A name that the model made up is its text, not the name of a tool.
+    const shownName = tool ? name : "unknown tool";
+    this.emit({ type: "call", id, name: shownName, args });
     let started = Date.now();
     let output: string;
     let failed = true;
@@ -249,7 +261,7 @@ export class Engine {
     }
     answer(output);
     if (refused) return this.emit({ type: "denied", id, name, why: refused });
-    this.emit({ type: "result", id, name, output, ms: Date.now() - started, failed });
+    this.emit({ type: "result", id, name: shownName, output, ms: Date.now() - started, failed });
   }
 
   private async makeRoom(signal: AbortSignal): Promise<void> {
@@ -270,11 +282,12 @@ export class Engine {
   }
 
   private async summarize(signal: AbortSignal): Promise<void> {
-    const old = [...this.journal.history];
-    const before = this.budget.used(old);
+    const all = [...this.journal.history];
+    const before = this.budget.used(all);
     const ask = (items: Item[]) =>
       this.model.answer([...items, { role: "user", content: SUMMARY_REQUEST }], this.schemas(), signal, (event) => event.type === "retry" && this.emit(event), false);
     // The conversation itself plus one question, so nearly all of it comes from the cache.
+    let old = all;
     let part = old;
     let limit = this.budget.limit;
     let answer;
@@ -284,19 +297,30 @@ export class Engine {
       } catch (err) {
         if (!isTooLong(err)) throw err;
         // Even the part was too much, so the model takes less than the budget says.
-        if (part !== old) limit = Math.floor(limit / 2);
-        part = newestPart(old, limit * 0.7);
-        if (!part.some((item) => item.role !== "developer")) throw new Error("The last message is too long for this model. Send a shorter one.");
+        if (part !== old) {
+          const smaller = Math.max(this.smallestLimit(), Math.floor(limit / 2));
+          if (smaller >= limit) throw new Error("This model takes too little to go on: the instructions and the last step fill it.");
+          limit = smaller;
+        }
+        const room = limit * 0.7 - this.fixedTokens();
+        part = newestPart(old, room);
+        if (isEmpty(part) && all.at(-1)?.type === "function_call_output") {
+          old = shortenUnread(all, room * 0.8);
+          part = newestPart(old, room);
+        }
+        if (isEmpty(part)) {
+          throw new Error(all.at(-1)?.role === "user" ? "The last message is too long for this model. Send a shorter one." : "The last step is too long for this model.");
+        }
       }
     }
-    if (part !== old) this.emit({ type: "warning", text: `The summary only saw the newest ${part.length} of ${old.length} items. The rest didn't fit.` });
+    if (part !== old) this.emit({ type: "warning", text: `The summary only saw the newest ${part.length} of ${all.length} items. The rest didn't fit.` });
     this.budget.limit = limit;
     const { text, cutOff, usage } = answer;
     if (!text || cutOff) throw new Error(`The conversation is full and the model gave no usable summary${cutOff ? ` (${cutOff})` : ""}. Nothing was lost; start a new session.`);
     const { history, replaced } = withSummary(old, text, this.budget.limit);
-    if (estimateTokens(history) >= estimateTokens(old)) throw new Error("The conversation is full and a summary doesn't make it shorter. Start a new session.");
+    if (estimateTokens(history) >= estimateTokens(all)) throw new Error("The conversation is full and a summary doesn't make it shorter. Start a new session.");
     this.journal.rewrite(history, "summarized");
-    this.budget.shrunk(old, history);
+    this.budget.shrunk(all, history);
     this.emit({ type: "summarized", items: replaced, before, after: this.budget.used(history), usage: usage ?? { input: before, cached: 0, output: estimateTokens(text) } });
   }
 
@@ -305,6 +329,8 @@ export class Engine {
     await Promise.allSettled([...this.servers.map((server) => server.close()), this.sandbox?.close()]);
   }
 }
+
+const isEmpty = (part: Item[]) => part.every((item) => item.role === "developer");
 
 /** Strict mode makes a provider follow the schema, but not every provider has it. */
 function checkArguments(tool: Tool, args: Record<string, unknown>): void {

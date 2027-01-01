@@ -1,6 +1,6 @@
 import { test } from "node:test";
 import assert from "node:assert/strict";
-import { existsSync, readFileSync, writeFileSync } from "node:fs";
+import { existsSync, readFileSync, symlinkSync, writeFileSync } from "node:fs";
 import { join } from "node:path";
 import { dataDir } from "../src/journal.js";
 import { problemWith, say, use } from "./fake-api.js";
@@ -224,4 +224,50 @@ test("a listener that fails doesn't end the work or answer a call twice", async 
   });
   assert.equal((await engine.send("go")).text, "done");
   assert.equal(outputs().length, 1);
+});
+
+const tooLong = { status: 400, code: "context_length_exceeded", message: "too long" };
+
+test("large results that don't fit together are shortened, not blamed on the user", async () => {
+  const root = project({ "a.txt": "zzzzzzz\n".repeat(5_000) });
+  for (const [files, limit] of [[5, 32_000], [10, 64_000], [5, 12_000]] as const) {
+    const { engine } = await start(root, (request, i) => {
+      if (JSON.stringify(request).length / 4 > limit) return tooLong;
+      return { items: request.tool_choice === "none" ? say("SUMMARY") : i === 0 ? use(...Array.from({ length: files }, () => read("a.txt"))) : say("done") };
+    });
+    assert.equal((await engine.send("read all files")).text, "done", `${files} files, ${limit}`);
+    assert.equal(problemWith([...engine.history]), null);
+  }
+});
+
+test("long instructions and a small window leave a session that works", async () => {
+  const root = project();
+  const settings = { instructions: "rule ".repeat(12_000) };
+  const { engine, home } = await start(root, () => ({ items: say("words ".repeat(1_500)) }), { settings });
+  for (let i = 0; i < 35; i++) await engine.send(`question ${i}`);
+  await engine.close();
+  const second = await start(root, (request) =>
+    JSON.stringify(request).length / 4 > 32_000 ? tooLong : { items: say(request.tool_choice === "none" ? "SUMMARY" : "words ".repeat(700)) },
+    { resume: true, home, settings });
+  for (let i = 0; i < 25; i++) assert.equal((await second.engine.send(`more ${i}`)).status, "done");
+});
+
+test("a long output can be read back when ~/.relay is a link, and a made-up tool name stays out of the events", async () => {
+  const root = project({ "a.txt": "line\n".repeat(20) });
+  const home = project();
+  symlinkSync(project(), join(home, ".relay"));
+  const command = "node -e \"console.log('word '.repeat(20000))\"";
+  const { engine, outputs, events } = await start(
+    root,
+    (request, i) => {
+      if (i === 0) return { items: use(["run_command", { command, timeout_seconds: null }], ["SECRET TEXT", {}]) };
+      if (i > 1) return { items: say("ok") };
+      const path = /\S+_0\.txt/.exec(request.input.find((item: any) => item.type === "function_call_output").output)![0];
+      return { items: use(read(path)) };
+    },
+    { home, ask: async () => "yes" },
+  );
+  await engine.send("go");
+  assert.match(outputs()[2]!, /^1\tword word/);
+  assert.ok(!events.some((e) => e.name === "SECRET TEXT"));
 });

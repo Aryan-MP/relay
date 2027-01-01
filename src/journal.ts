@@ -1,5 +1,5 @@
 import { createHash } from "node:crypto";
-import { appendFileSync, mkdirSync, readFileSync, readdirSync, statSync } from "node:fs";
+import { appendFileSync, mkdirSync, readFileSync, readdirSync, realpathSync, statSync } from "node:fs";
 import { homedir } from "node:os";
 import { basename, join } from "node:path";
 import { DatabaseSync } from "node:sqlite";
@@ -25,7 +25,7 @@ export function dataDir(root: string, name: "sessions" | "outputs", home = homed
   const id = `${basename(root).replace(/[^\w-]/g, "_").slice(0, 40)}-${createHash("sha256").update(root).digest("hex").slice(0, 12)}`;
   const dir = join(home, ".relay", "projects", id, name);
   mkdirSync(dir, { recursive: true, mode: 0o700 });
-  return dir;
+  return realpathSync(dir); // ~/.relay can be a link
 }
 
 const BUSY = 5;
@@ -36,7 +36,7 @@ const BUSY = 5;
  * dies. A file with a process number in it needs guesses about old numbers.
  */
 function lock(path: string): DatabaseSync {
-  const db = new DatabaseSync(`${path}.lock`);
+  const db = new DatabaseSync(`${path}.lock`, { timeout: 500 }); // two at the same moment: one of them has to wait, or both give up
   try {
     db.exec("PRAGMA journal_mode = MEMORY; BEGIN EXCLUSIVE");
     return db;

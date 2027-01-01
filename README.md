@@ -136,7 +136,7 @@ npm run bench      # the table above, for this version
 
 To compare with the old version: `git worktree add ../relay-v0 v0.1.0`, `npm ci` in that folder, then `npm run bench -- --v0 ../relay-v0`. Add `--look-back 4` for the model that needs earlier files again.
 
-A second model reviewed 1.0 twice, and tried to break it. The first round found 15 problems, among them two ways out of the sandbox. The second found 10 more, and showed that one of my fixes could be beaten by swapping folders fast enough. What could be fixed is fixed and mostly covered by tests. What could not is in the list above.
+A second model reviewed 1.0 three times, and tried to break it. The first round found 15 problems, among them two ways out of the sandbox. The second found 10 more, and showed that one of my fixes could be beaten by swapping folders fast enough. The third found six small ones and no way out. What could be fixed is fixed and mostly covered by tests. What could not is in the list above.
 
 Built together with Claude Code. I planned it, decided and checked; most of the code of 1.0 was written by the model.
 

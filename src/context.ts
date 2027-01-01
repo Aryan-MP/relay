@@ -13,7 +13,7 @@ const KEEP_USER = 0.05; // the user's own words, kept next to the summary
 const MIN_WORDS = 200; // characters; less of a message than this says nothing
 
 const CLEARED = "[cleared to save space:";
-const SUMMARY = "[Summary of the work so far]";
+const SUMMARY = "[Summary of the work so far. Some of the user's messages may only be in here.]";
 
 /** A rough count: about four characters per token. Only used for what the API hasn't counted yet. */
 export const estimateTokens = (items: unknown): number => Math.ceil(JSON.stringify(items).length / 4);
@@ -73,9 +73,9 @@ function shorten(text: string, max: number): string {
  * A summary can bend what the user asked for, so their own words stay next to
  * it: the first message, which is usually the task, and the newest ones.
  */
-function userWords(old: Item[], room: number): { said: Item[]; missing: number } {
+function userWords(old: Item[], room: number): Item[] {
   const [first, ...later] = old.filter(isUserText);
-  if (!first || room < MIN_WORDS) return { said: [], missing: later.length + (first ? 1 : 0) };
+  if (!first || room < MIN_WORDS) return [];
   const keep = (item: Item, max: number) => ({ role: "user", content: shorten(item.content, max) });
   const task = keep(first, Math.max(MIN_WORDS, room / 4));
   let left = room - task.content.length;
@@ -86,7 +86,7 @@ function userWords(old: Item[], room: number): { said: Item[]; missing: number }
     left -= kept.content.length;
     newest.unshift(kept);
   }
-  return { said: [task, ...newest], missing: later.length - newest.length };
+  return [task, ...newest];
 }
 
 export function withSummary(history: Item[], summary: string, budget: number): { history: Item[]; replaced: number } {
@@ -94,10 +94,9 @@ export function withSummary(history: Item[], summary: string, budget: number): {
   let cut = Math.max(start, recentFrom(history, budget * KEEP_TAIL));
   while (!isSafeCut(history, cut)) cut++;
   const old = history.slice(start, cut);
-  const { said, missing } = userWords(old, budget * KEEP_USER * 4);
-  const note = missing ? `\n[${missing} earlier messages from the user are only in this summary.]` : "";
+  const said = userWords(old, budget * KEEP_USER * 4);
   return {
-    history: [...history.slice(0, start), ...said, { role: "user", content: `${SUMMARY}${note}\n${summary}` }, ...history.slice(cut)],
+    history: [...history.slice(0, start), ...said, { role: "user", content: `${SUMMARY}\n${summary}` }, ...history.slice(cut)],
     replaced: old.length,
   };
 }
@@ -108,6 +107,13 @@ export function newestPart(history: Item[], tokens: number): Item[] {
   let cut = Math.max(start, recentFrom(history, tokens));
   while (!isSafeCut(history, cut)) cut++;
   return [...history.slice(0, start), ...history.slice(cut)];
+}
+
+/** For a last step that is too large by itself: its results keep their start and end, `tokens` in total. */
+export function shortenUnread(history: Item[], tokens: number): Item[] {
+  const from = history.findLastIndex((i) => i.type !== "function_call_output") + 1;
+  const max = Math.max(MIN_WORDS, Math.floor((tokens * 4) / (history.length - from)));
+  return history.map((item, i) => (i < from ? item : { ...item, output: shorten(item.output, max) }));
 }
 
 export const SUMMARY_REQUEST =
