@@ -1,4 +1,9 @@
-<img src="assets/logo.svg" width="72" height="72" alt="Relay logo">
+<picture>
+  <source media="(prefers-reduced-motion: reduce) and (max-width: 600px)" srcset="assets/banner-phone-still.webp">
+  <source media="(prefers-reduced-motion: reduce)" srcset="assets/banner-still.webp">
+  <source media="(max-width: 600px)" srcset="assets/banner-phone.webp">
+  <img src="assets/banner.webp" width="100%" alt="Relay: a coding agent written from scratch, and everything that broke. 8 bugs found by its own tests. A bright light moves around inside a glass box.">
+</picture>
 
 # Relay
 
