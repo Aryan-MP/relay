@@ -1,5 +1,5 @@
 // Plain JavaScript, because the search thread loads it too, without a build step.
-import { closeSync, constants, fstatSync, lstatSync, openSync, realpathSync, statSync } from "node:fs";
+import { closeSync, constants, fstatSync, lstatSync, openSync, readlinkSync, realpathSync } from "node:fs";
 import { basename, dirname, join, resolve, sep } from "node:path";
 
 /**
@@ -31,21 +31,43 @@ export function resolveInside(root, path) {
   return real;
 }
 
+/** macOS: refuse a link anywhere in the path, not only at its end. Node has no name for this flag. */
+const O_NOFOLLOW_ANY = 0x20000000;
+/** Linux: a folder to start from, without the right to list it. Node has no name for this one either. */
+const O_PATH = 0x200000;
+
 /**
- * Opens a file and then checks where it really is. Checking first and opening
- * later leaves a gap, in which a program can swap a folder for a link.
+ * Opens a path that holds no links, and fails if one has appeared since.
+ * @param {string} real
+ * @param {number} flags
+ */
+function openWithoutLinks(real, flags) {
+  if (process.platform === "darwin") return openSync(real, flags | O_NOFOLLOW_ANY, 0o666);
+  // Linux has no such flag for open(). So hold the folder, ask the system where it is, and open the file from there.
+  const folder = openSync(dirname(real), O_PATH | constants.O_DIRECTORY);
+  try {
+    const at = `/proc/self/fd/${folder}`;
+    if (readlinkSync(at) !== dirname(real)) throw new Error("a folder changed while the file was being opened");
+    return openSync(`${at}/${basename(real)}`, flags | constants.O_NOFOLLOW, 0o666);
+  } finally {
+    closeSync(folder);
+  }
+}
+
+/**
+ * Opens a file inside the root. A program can swap a folder for a link between
+ * the check and the opening, and no later check is sure to notice. So the
+ * opening itself doesn't follow links.
  * @param {string} root
  * @param {string} path
  * @param {number} flags
  */
 export function openInside(root, path, flags) {
-  const fd = openSync(resolveInside(root, path), flags | constants.O_NOFOLLOW | constants.O_NONBLOCK, 0o666);
+  const real = resolveInside(root, path);
+  const fd = openWithoutLinks(real, flags | constants.O_NONBLOCK);
   try {
     const opened = fstatSync(fd);
     if (!opened.isFile()) throw new Error(`${path} is not a file`);
-    const real = resolveInside(root, path);
-    const there = statSync(real);
-    if (opened.ino !== there.ino || opened.dev !== there.dev) throw new Error(`${path} changed while it was being opened`);
     return { fd, real, size: opened.size };
   } catch (err) {
     closeSync(fd);

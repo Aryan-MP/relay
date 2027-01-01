@@ -24,6 +24,10 @@ const RETRY_MS = 500;
 /** No usable answer, for a reason that may pass. Nothing was kept, so the step can simply be done again. */
 class StreamBroke extends Error {}
 
+/** The same news as a 400 with this code, but told after the answer had started. */
+class TooLong extends Error {}
+const TOO_LONG = "context_length_exceeded";
+
 export class Model {
   private readonly client: OpenAI;
 
@@ -92,13 +96,14 @@ export class Model {
         } else if (event.type === "response.failed") {
           const { code, message } = event.response.error ?? {};
           const reason = `the model failed: ${message ?? "no reason given"}`;
+          if ((code as string) === TOO_LONG) throw new TooLong(reason);
           throw code === "server_error" || code === "rate_limit_exceeded" ? new StreamBroke(reason) : new Error(reason);
         } else if (event.type === "error") {
-          throw new StreamBroke(event.message);
+          throw event.code === TOO_LONG ? new TooLong(event.message) : new StreamBroke(event.message);
         }
       }
     } catch (err) {
-      if (signal.aborted || err instanceof APIUserAbortError || err instanceof StreamBroke) throw err;
+      if (signal.aborted || err instanceof APIUserAbortError || err instanceof StreamBroke || err instanceof TooLong) throw err;
       // An error with a status is an answer from the API. One without is a broken connection.
       if (err instanceof APIConnectionError || (err instanceof Error && !(err instanceof APIError) && isNetworkError(err))) {
         throw new StreamBroke(err.message);
@@ -113,4 +118,4 @@ export class Model {
 const isNetworkError = (err: Error) => err instanceof TypeError || "code" in err || "cause" in err;
 
 export const isTooLong = (err: unknown): boolean =>
-  err instanceof APIError && (err.code === "context_length_exceeded" || (err.status === 400 && /context (length|window)/i.test(err.message)));
+  err instanceof TooLong || (err instanceof APIError && (err.code === TOO_LONG || (err.status === 400 && /context (length|window)/i.test(err.message))));

@@ -70,7 +70,15 @@ export class Engine {
   ) {}
 
   static async start(options: EngineOptions = {}): Promise<Engine> {
-    const { resume = false, mode = "ask", ask = null, on = () => {} } = options;
+    const { resume = false, mode = "ask", ask = null } = options;
+    // Who listens must not be able to end the work, for example with a full disk.
+    const on: Listener = (event) => {
+      try {
+        options.on?.(event);
+      } catch {
+        // The work goes on without them.
+      }
+    };
     const root = realpathSync(options.root ?? process.cwd());
     const home = realpathSync(options.home ?? homedir());
     if (`${home}${sep}`.startsWith(root === sep ? sep : root + sep)) {
@@ -214,11 +222,9 @@ export class Engine {
     }
     this.emit({ type: "call", id, name, args });
     let started = Date.now();
-    const finish = (output: string, failed: boolean) => {
-      answer(output);
-      this.emit({ type: "result", id, name, output, ms: Date.now() - started, failed });
-    };
-    if (!tool) return finish(`error: there is no tool called ${name}`, true);
+    let output: string;
+    let failed = true;
+    let refused: string | null = null;
 
     // Many calls in one step share the room that is left, so that the model can read all results before any of them is summarized.
     const room = this.budget.room(this.journal.history) * 4;
@@ -227,22 +233,23 @@ export class Engine {
       root: this.root, outputs: this.outputs, signal, callId: id, sandbox: this.sandbox, passEnv: this.settings.passEnv, maxOutput, approved: false,
     };
     try {
+      if (!tool) throw new Error(`there is no tool called ${name}`);
       checkArguments(tool, args as Record<string, unknown>);
       const access = tool.access(args, context);
-      const refused = await this.permissions.refuse(name, args, access, signal);
-      if (refused) {
-        answer(`error: ${refused}`);
-        this.emit({ type: "denied", id, name, why: refused });
-        return;
-      }
-      if (signal.aborted) return finish("error: cancelled by the user before it ran", true);
+      refused = await this.permissions.refuse(name, args, access, signal);
+      if (refused) throw new Error(refused);
+      if (signal.aborted) throw new Error("cancelled by the user before it ran");
       context.approved = access.kind === "ask";
       this.journal.running(id);
       started = Date.now(); // without the time a person took to say yes
-      finish(limitOutput(await tool.execute(args, context), context), false);
+      output = limitOutput(await tool.execute(args, context), context);
+      failed = false;
     } catch (err) {
-      finish(limitOutput(`error: ${(err as Error).message}`, context), true);
+      output = limitOutput(`error: ${(err as Error).message}`, context);
     }
+    answer(output);
+    if (refused) return this.emit({ type: "denied", id, name, why: refused });
+    this.emit({ type: "result", id, name, output, ms: Date.now() - started, failed });
   }
 
   private async makeRoom(signal: AbortSignal): Promise<void> {
@@ -267,16 +274,23 @@ export class Engine {
     const before = this.budget.used(old);
     const ask = (items: Item[]) =>
       this.model.answer([...items, { role: "user", content: SUMMARY_REQUEST }], this.schemas(), signal, (event) => event.type === "retry" && this.emit(event), false);
+    // The conversation itself plus one question, so nearly all of it comes from the cache.
+    let part = old;
+    let limit = this.budget.limit;
     let answer;
-    try {
-      // The conversation itself plus one question, so nearly all of it comes from the cache.
-      answer = await ask(old);
-    } catch (err) {
-      if (!isTooLong(err)) throw err;
-      const part = newestPart(old, this.budget.limit * 0.7);
-      this.emit({ type: "warning", text: `Only the newest ${part.length} of ${old.length} items fit in the summary.` });
-      answer = await ask(part);
+    while (!answer) {
+      try {
+        answer = await ask(part);
+      } catch (err) {
+        if (!isTooLong(err)) throw err;
+        // Even the part was too much, so the model takes less than the budget says.
+        if (part !== old) limit = Math.floor(limit / 2);
+        part = newestPart(old, limit * 0.7);
+        if (!part.some((item) => item.role !== "developer")) throw new Error("The last message is too long for this model. Send a shorter one.");
+      }
     }
+    if (part !== old) this.emit({ type: "warning", text: `The summary only saw the newest ${part.length} of ${old.length} items. The rest didn't fit.` });
+    this.budget.limit = limit;
     const { text, cutOff, usage } = answer;
     if (!text || cutOff) throw new Error(`The conversation is full and the model gave no usable summary${cutOff ? ` (${cutOff})` : ""}. Nothing was lost; start a new session.`);
     const { history, replaced } = withSummary(old, text, this.budget.limit);

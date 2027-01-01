@@ -1,7 +1,8 @@
 import { createHash } from "node:crypto";
-import { appendFileSync, existsSync, mkdirSync, readFileSync, readdirSync, rmSync, statSync, writeFileSync } from "node:fs";
+import { appendFileSync, mkdirSync, readFileSync, readdirSync, statSync } from "node:fs";
 import { homedir } from "node:os";
 import { basename, join } from "node:path";
+import { DatabaseSync } from "node:sqlite";
 import type { Item } from "./types.js";
 
 type Entry =
@@ -27,14 +28,45 @@ export function dataDir(root: string, name: "sessions" | "outputs", home = homed
   return dir;
 }
 
-const isAlive = (pid: number): boolean => {
+const BUSY = 5;
+
+/**
+ * Two Relays in one session would answer the same call twice. SQLite is here
+ * only for its lock, which the system releases when a process dies, however it
+ * dies. A file with a process number in it needs guesses about old numbers.
+ */
+function lock(path: string): DatabaseSync {
+  const db = new DatabaseSync(`${path}.lock`);
   try {
-    process.kill(pid, 0);
-    return true;
+    db.exec("PRAGMA journal_mode = MEMORY; BEGIN EXCLUSIVE");
+    return db;
   } catch (err) {
-    return (err as NodeJS.ErrnoException).code === "EPERM";
+    db.close();
+    if ((err as { errcode?: number }).errcode === BUSY) throw new Error("This session is still open in another Relay.");
+    throw err;
   }
-};
+}
+
+/** What a session file says, or null if it isn't one. */
+function parse(text: string): { history: Item[]; started: string[] } | null {
+  const history: Item[] = [];
+  const started: string[] = [];
+  let valid = false;
+  for (const line of text.split("\n")) {
+    let entry: Entry;
+    try {
+      entry = JSON.parse(line);
+    } catch {
+      // A write that stopped halfway. What it held was never part of the conversation.
+      continue;
+    }
+    if (entry?.type === "start") valid = true;
+    if (entry?.type === "items") history.push(...entry.items);
+    if (entry?.type === "running") started.push(entry.call_id);
+    if (entry?.type === "rewrite") history.splice(0, history.length, ...entry.history);
+  }
+  return valid ? { history, started } : null;
+}
 
 /**
  * The conversation on disk: one JSON object per line, only ever added to.
@@ -48,11 +80,10 @@ export class Journal {
 
   private constructor(
     private readonly path: string,
+    private readonly lock: DatabaseSync,
     readonly history: Item[],
     readonly resumed: boolean,
-  ) {
-    this.lock();
-  }
+  ) {}
 
   get id(): string {
     return basename(this.path, ".jsonl");
@@ -61,65 +92,31 @@ export class Journal {
   static create(dir: string): Journal {
     const now = new Date();
     const id = `${now.toISOString().replace(/[:.]/g, "-")}-${process.pid}`;
-    const journal = new Journal(join(dir, `${id}.jsonl`), [], false);
+    const path = join(dir, `${id}.jsonl`);
+    const journal = new Journal(path, lock(path), [], false);
     journal.write({ type: "start", id, at: now.toISOString(), version: 1 });
     return journal;
   }
 
-  /** The latest session that can be read, or null. */
+  /** The latest session in which somebody said something, or null. */
   static latest(dir: string): Journal | null {
     const files = readdirSync(dir)
       .filter((f) => f.endsWith(".jsonl"))
       .map((f) => join(dir, f))
       .sort((a, b) => statSync(b).mtimeMs - statSync(a).mtimeMs);
-    for (const path of files) {
-      const journal = Journal.open(path);
-      if (journal) return journal;
-    }
-    return null;
+    const path = files.find((file) => parse(readFileSync(file, "utf-8"))?.history.some((item) => item.role === "user"));
+    return path ? Journal.open(path) : null;
   }
 
-  private static open(path: string): Journal | null {
-    const text = readFileSync(path, "utf-8");
-    const history: Item[] = [];
-    const started: string[] = [];
-    let valid = false;
-    for (const line of text.split("\n")) {
-      let entry: Entry;
-      try {
-        entry = JSON.parse(line);
-      } catch {
-        // A write that stopped halfway. What it held was never part of the conversation.
-        continue;
-      }
-      if (entry?.type === "start") valid = true;
-      if (entry?.type === "items") history.push(...entry.items);
-      if (entry?.type === "running") started.push(entry.call_id);
-      if (entry?.type === "rewrite") history.splice(0, history.length, ...entry.history);
-    }
-    if (!valid) return null;
-    const journal = new Journal(path, history, true);
+  private static open(path: string): Journal {
+    const held = lock(path);
+    const text = readFileSync(path, "utf-8"); // again: until now another Relay could write to it
+    const { history, started } = parse(text)!;
+    const journal = new Journal(path, held, history, true);
     journal.torn = !text.endsWith("\n");
     for (const id of started) journal.started.add(id);
     journal.settle();
     return journal;
-  }
-
-  /** Two Relays in one session would answer the same call twice. */
-  private lock(): void {
-    const path = `${this.path}.lock`;
-    for (let attempt = 0; attempt < 2; attempt++) {
-      try {
-        writeFileSync(path, String(process.pid), { flag: "wx", mode: 0o600 });
-        return;
-      } catch (err) {
-        if ((err as NodeJS.ErrnoException).code !== "EEXIST") throw err;
-        const owner = Number(readFileSync(path, "utf-8"));
-        if (owner && isAlive(owner)) throw new Error(`This session is still open in another Relay (process ${owner}).`);
-        rmSync(path, { force: true }); // left behind by a crash
-      }
-    }
-    throw new Error("Could not lock the session.");
   }
 
   /**
@@ -163,7 +160,8 @@ export class Journal {
     this.torn = false;
   }
 
+  /** The lock file stays. Removing it could take it away from a Relay that is just opening it. */
   close(): void {
-    if (existsSync(this.path)) rmSync(`${this.path}.lock`, { force: true });
+    if (this.lock.isOpen) this.lock.close();
   }
 }

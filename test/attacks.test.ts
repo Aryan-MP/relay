@@ -3,7 +3,8 @@
 import { after, test } from "node:test";
 import assert from "node:assert/strict";
 import { spawn, spawnSync } from "node:child_process";
-import { existsSync, mkdirSync, readFileSync, readdirSync, symlinkSync, writeFileSync } from "node:fs";
+import { once } from "node:events";
+import { existsSync, lstatSync, mkdirSync, readFileSync, readdirSync, symlinkSync, writeFileSync } from "node:fs";
 import { join } from "node:path";
 import { setTimeout as sleep } from "node:timers/promises";
 import { startSandbox } from "../src/sandbox.js";
@@ -47,40 +48,55 @@ test("a file that turns into a secret after the check is not read or written", (
   assert.equal(readFileSync(join(root, ".env"), "utf-8"), "KEY=sk-fake");
 });
 
-test("swapping a folder for a link at the right moment doesn't get a file out or in", async () => {
-  const outside = project({ "secret.txt": "sk-fake" });
-  const root = project({ "real/secret.txt": "harmless" });
-  symlinkSync(outside, join(root, "link"));
-  // Swaps "d" between the real folder and the link, as fast as it can, for three seconds.
-  const swap = `import os,time
+// Deep paths take longer to check, which gives the swap more time.
+for (const depth of [0, 60]) {
+  test(`swapping a folder for a link at the right moment doesn't get a file out or in, ${depth} folders deep`, async () => {
+    const deep = "a/".repeat(depth);
+    const outside = project({ [`${deep}secret.txt`]: "sk-fake" });
+    const root = project({ [`d/${deep}secret.txt`]: "harmless" });
+    symlinkSync(outside, join(root, "link"));
+    // Exchanges the folder "d" and the link "link" in one system call, as fast as it can.
+    const swap = `import ctypes,sys,time
+libc=ctypes.CDLL(None)
+mac=sys.platform=='darwin'
+call,here=(libc.renameatx_np,-2) if mac else (libc.renameat2,-100)
 end=time.time()+3
 while time.time()<end:
-  os.symlink('real','t'); os.rename('t','d'); os.symlink('link','t'); os.rename('t','d')`;
-  const child = spawn("python3", ["-c", swap], { cwd: root });
-  while (!existsSync(join(root, "d"))) await sleep(5);
-  const c = context(root);
-  let reads = 0;
-  let writes = 0;
-  const end = Date.now() + 2_500;
-  while (Date.now() < end) {
-    try {
-      assert.doesNotMatch(readFileTool.execute({ path: "d/secret.txt", offset: null, limit: null }, c) as string, /sk-fake/);
-      reads++;
-    } catch (err) {
-      if (err instanceof assert.AssertionError) throw err;
+  if call(here,b'd',here,b'link',2): sys.exit('no swap')`;
+    const child = spawn("python3", ["-c", swap], { cwd: root, stdio: "inherit" });
+    await once(child, "spawn");
+    const c = context(root);
+    const path = `d/${deep}secret.txt`;
+    let reads = 0;
+    let writes = 0;
+    const end = Date.now() + 2_500;
+    while (Date.now() < end) {
+      try {
+        assert.doesNotMatch(readFileTool.execute({ path, offset: null, limit: null }, c) as string, /sk-fake/);
+        reads++;
+      } catch (err) {
+        if (err instanceof assert.AssertionError) throw err;
+      }
+      for (const write of [
+        () => editFileTool.execute({ path, old_string: "harm", new_string: "HARM" }, c),
+        () => writeFileTool.execute({ path: `d/${deep}new.txt`, content: "x" }, c),
+      ]) {
+        try {
+          write();
+          writes++;
+        } catch {
+          // Refused, or nothing left to replace.
+        }
+      }
     }
-    try {
-      editFileTool.execute({ path: "d/secret.txt", old_string: "harm", new_string: "HARM" }, c);
-      writes++;
-    } catch {
-      // Refused, or nothing left to replace.
-    }
-  }
-  await new Promise((resolve) => child.once("exit", resolve));
-  assert.ok(reads > 20, `only ${reads} reads got through, so this proves little`);
-  assert.equal(readFileSync(join(outside, "secret.txt"), "utf-8"), "sk-fake");
-  assert.equal(writes, 1, "an edit in the real folder works");
-});
+    assert.equal(child.exitCode ?? (await once(child, "exit"))[0], 0);
+    assert.ok(reads > 20 && writes > 20, `only ${reads} reads and ${writes} writes got through, so this proves little`);
+    assert.equal(readFileSync(join(outside, deep, "secret.txt"), "utf-8"), "sk-fake");
+    assert.deepEqual(readdirSync(join(outside, deep)), ["secret.txt"], "not even an empty file");
+    const real = lstatSync(join(root, "d")).isSymbolicLink() ? "link" : "d";
+    assert.equal(readFileSync(join(root, real, deep, "secret.txt"), "utf-8"), "HARMless", "an edit in the real folder works");
+  });
+}
 
 test("an MCP server doesn't start from the project's own programs", async () => {
   const root = project();
@@ -145,6 +161,10 @@ test("a command can't leave something behind that runs later, outside the sandbo
     "mkdir .claude",
     "mkdir .cursor",
     "echo x > .mcp.json",
+    "echo script-shell=./evil.sh > .npmrc",
+    "echo x > .yarnrc.yml",
+    "mkdir .zed",
+    "mkdir .githooks",
   ]) {
     const output = await run(command);
     assert.match(output, /started/, command);
@@ -161,4 +181,20 @@ test("a program that leaves its group and its parent ends with the command", asy
   const last = readFileSync(join(cwd, "tick"), "utf-8");
   await sleep(500);
   assert.equal(readFileSync(join(cwd, "tick"), "utf-8"), last);
+});
+
+test("a program that only has the command's mark in a file name is left alone", async () => {
+  const cwd = project();
+  const command = `touch "RELAY_COMMAND=$RELAY_COMMAND"; while [ ! -e go ]; do sleep 0.05; done`;
+  const run = runShell(command, { cwd });
+  let mark: string | undefined;
+  while (!(mark = readdirSync(cwd).find((name) => name.startsWith("RELAY_COMMAND=")))) await sleep(20);
+  const ours = spawn(process.execPath, ["-e", "setInterval(() => {}, 1000)", mark], { stdio: "ignore" });
+  await once(ours, "spawn");
+  writeFileSync(join(cwd, "go"), "");
+  await run;
+  await sleep(100);
+  const { signalCode } = ours;
+  ours.kill();
+  assert.equal(signalCode, null);
 });

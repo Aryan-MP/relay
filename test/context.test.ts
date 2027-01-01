@@ -43,6 +43,23 @@ test("a summary keeps the user's own words", () => {
   assert.match(history[2]!.content, /SUMMARY/);
 });
 
+test("a long message keeps its start and end, and what is left out is marked", () => {
+  const long = `START ${"x".repeat(28_000)} END`;
+  const chat = [system, user("never touch the database"), ...say("ok"), user(long), ...say("ok")];
+  const { history } = withSummary(chat, "SUMMARY", 128_000 / 4);
+  const text = history.map((i) => i.content);
+  assert.equal(text[1], "never touch the database");
+  assert.match(text[2], /^START x+\n\[\.\.\. \d+ characters left out \.\.\.\]\nx+ END$/);
+
+  const many = [system, user("the task"), ...Array.from({ length: 60 }, (_, i) => [user(`${i} ${"y".repeat(500)}`), ...say("ok")]).flat()];
+  const short = withSummary(many, "SUMMARY", 20_000).history.filter((i) => i.role === "user").map((i) => i.content);
+  assert.equal(short[0], "the task");
+  const shown = short.filter((t) => /^\d/.test(t)).length;
+  const inTail = 60 - shown - Number(/\[(\d+) earlier messages from the user/.exec(short.join())![1]);
+  assert.equal(inTail, 0, "every message is shown or counted");
+  assert.ok(short.slice(0, -1).join("").length < 20_000 * 0.05 * 4 + 20_000 * 0.1 * 4);
+});
+
 test("clearing keeps the calls, the newest outputs and the small ones", () => {
   const history = session(5);
   history[5]!.output = "small";

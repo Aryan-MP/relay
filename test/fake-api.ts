@@ -10,6 +10,8 @@ export type Reply =
   | { status: number; code?: string; message?: string }
   /** The connection closes after this much text. */
   | { breakAfter: string }
+  /** Fails after the answer has started. */
+  | { failed: string }
   /** Never answers. */
   | { hang: true };
 
@@ -108,6 +110,10 @@ export class FakeApi {
       send({ type: "response.output_text.delta", item_id: "m", output_index: 0, content_index: 0, delta: reply.breakAfter });
       setTimeout(() => res.destroy(), 20);
       return;
+    }
+    if ("failed" in reply) {
+      send({ type: "response.failed", response: { ...response, status: "failed", error: { code: reply.failed, message: "scripted failure" } } });
+      return void res.end();
     }
     items.forEach((item, output_index) => {
       send({ type: "response.output_item.added", output_index, item });

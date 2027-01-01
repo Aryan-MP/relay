@@ -10,6 +10,7 @@ const SUMMARIZE_AT = 0.85;
 const KEEP_RECENT = 0.2; // newest part that clearing leaves alone
 const KEEP_TAIL = 0.1; // newest part that a summary leaves alone
 const KEEP_USER = 0.05; // the user's own words, kept next to the summary
+const MIN_WORDS = 200; // characters; less of a message than this says nothing
 
 const CLEARED = "[cleared to save space:";
 const SUMMARY = "[Summary of the work so far]";
@@ -60,23 +61,43 @@ export function isSafeCut(history: Item[], at: number): boolean {
 
 const isUserText = (i: Item) => i.role === "user" && typeof i.content === "string" && !i.content.startsWith(SUMMARY);
 
+/** The start and the end, because a long message often has the question at one of them. */
+function shorten(text: string, max: number): string {
+  if (text.length <= max) return text;
+  const half = Math.floor((max - 50) / 2);
+  const note = `\n[... ${text.length - 2 * half} characters left out ...]\n`;
+  return (text.slice(0, half) + note + text.slice(-half)).toWellFormed();
+}
+
+/**
+ * A summary can bend what the user asked for, so their own words stay next to
+ * it: the first message, which is usually the task, and the newest ones.
+ */
+function userWords(old: Item[], room: number): { said: Item[]; missing: number } {
+  const [first, ...later] = old.filter(isUserText);
+  if (!first || room < MIN_WORDS) return { said: [], missing: later.length + (first ? 1 : 0) };
+  const keep = (item: Item, max: number) => ({ role: "user", content: shorten(item.content, max) });
+  const task = keep(first, Math.max(MIN_WORDS, room / 4));
+  let left = room - task.content.length;
+  const newest: Item[] = [];
+  for (const item of later.reverse()) {
+    if (left < Math.min(MIN_WORDS, item.content.length)) break;
+    const kept = keep(item, Math.min(left, Math.max(MIN_WORDS, room / 2)));
+    left -= kept.content.length;
+    newest.unshift(kept);
+  }
+  return { said: [task, ...newest], missing: later.length - newest.length };
+}
+
 export function withSummary(history: Item[], summary: string, budget: number): { history: Item[]; replaced: number } {
   const start = history[0]?.role === "developer" ? 1 : 0;
   let cut = Math.max(start, recentFrom(history, budget * KEEP_TAIL));
   while (!isSafeCut(history, cut)) cut++;
   const old = history.slice(start, cut);
-
-  // A summary can bend what the user asked for. Their own words stay, newest first.
-  const said: Item[] = [];
-  let room = budget * KEEP_USER * 4;
-  for (const item of old.filter(isUserText).reverse()) {
-    const content = item.content.slice(0, room);
-    if (!content) break;
-    room -= content.length;
-    said.unshift({ role: "user", content });
-  }
+  const { said, missing } = userWords(old, budget * KEEP_USER * 4);
+  const note = missing ? `\n[${missing} earlier messages from the user are only in this summary.]` : "";
   return {
-    history: [...history.slice(0, start), ...said, { role: "user", content: `${SUMMARY}\n${summary}` }, ...history.slice(cut)],
+    history: [...history.slice(0, start), ...said, { role: "user", content: `${SUMMARY}${note}\n${summary}` }, ...history.slice(cut)],
     replaced: old.length,
   };
 }

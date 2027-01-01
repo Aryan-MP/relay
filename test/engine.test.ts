@@ -180,3 +180,48 @@ test("doesn't start in the home folder", async () => {
   await assert.rejects(start(home, [], { home }), /in a project folder/);
   await start(join(home, "work"), [], { home });
 });
+
+test("a session much larger than the model's window comes back", async () => {
+  for (const limit of [30_000, 12_000]) {
+    const root = project();
+    const { engine, home } = await start(root, () => ({ items: say("words ".repeat(1_500)) }));
+    for (let i = 0; i < 35; i++) await engine.send(`question ${i}`);
+    await engine.close();
+    const second = await start(root, (request) => {
+      if (JSON.stringify(request).length / 4 > limit) return { status: 400, code: "context_length_exceeded", message: "too long" };
+      return { items: say(request.tool_choice === "none" ? "SUMMARY" : "going on") };
+    }, { resume: true, home });
+    assert.equal(second.engine.session.resumed, true);
+    assert.equal((await second.engine.send("go on")).text, "going on");
+    assert.ok(second.events.some((e) => e.type === "warning" && /only saw the newest/.test(e.text)));
+    const before = second.api.requests.length;
+    await second.engine.send("and on");
+    assert.equal(second.api.requests.length, before + 1, "it has learned the limit");
+  }
+});
+
+test("a message that is too long for the model is refused, and a shorter one works", async () => {
+  const { engine } = await start(project(), (request) =>
+    JSON.stringify(request).length / 4 > 10_000
+      ? { status: 400, code: "context_length_exceeded", message: "too long" }
+      : { items: say(request.tool_choice === "none" ? "SUMMARY" : "ok") });
+  await assert.rejects(engine.send("x".repeat(80_000)), /last message is too long for this model/);
+  assert.equal((await engine.send("short")).text, "ok");
+});
+
+test("too long also counts when the model says it after the answer has started", async () => {
+  const root = project({ "a.txt": "zzzzzzz\n".repeat(2_500) });
+  const { engine } = await start(root, (_r, i) =>
+    i === 2 ? { failed: "context_length_exceeded" } : { items: i < 2 ? use(read("a.txt")) : say("done") });
+  assert.equal((await engine.send("go")).text, "done");
+});
+
+test("a listener that fails doesn't end the work or answer a call twice", async () => {
+  const { engine, outputs } = await start(project({ "a.txt": "x" }), [{ items: use(read("a.txt")) }, { items: say("done") }], {
+    on: () => {
+      throw new Error("disk full");
+    },
+  });
+  assert.equal((await engine.send("go")).text, "done");
+  assert.equal(outputs().length, 1);
+});

@@ -1,8 +1,9 @@
 import { after, test } from "node:test";
 import assert from "node:assert/strict";
 import { spawn } from "node:child_process";
-import { existsSync, readFileSync } from "node:fs";
+import { existsSync, readFileSync, rmSync } from "node:fs";
 import { join } from "node:path";
+import { traceTo } from "../src/trace.js";
 import { FakeApi, say, use, type Reply } from "./fake-api.js";
 import { project } from "./helpers.js";
 
@@ -64,4 +65,18 @@ test("a .env in the project can't change where your key goes", async () => {
   const { code, api } = await relay(root, ["run", "x"], [{ items: say("ok") }]);
   assert.equal(code, 0);
   assert.equal(api.requests[0]!.model, "fake");
+});
+
+test("the trace survives its folder, and holds no text from warnings", async () => {
+  const root = project({ "logs/x": "", ".relay/settings.json": '{"maxSteps": FAKE-CONTENT}' });
+  const { code, stderr } = await relay(root, ["run", "x", "--trace", "logs/t.jsonl"], [{ items: say("ok") }]);
+  assert.equal(code, 0, stderr);
+  assert.match(stderr, /FAKE-CONTE/, "the person does see it");
+  const trace = readFileSync(join(root, "logs/t.jsonl"), "utf-8");
+  assert.match(trace, /"warning","size":\d+/);
+  assert.doesNotMatch(trace, /FAKE/);
+
+  const write = traceTo(join(root, "logs/second.jsonl"));
+  rmSync(join(root, "logs"), { recursive: true });
+  write({ type: "warning", text: "x" });
 });

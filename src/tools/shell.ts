@@ -13,6 +13,16 @@ const GRACE_MS = 300;
 const running = new Map<ChildProcess, string>();
 process.on("exit", () => running.forEach((mark, child) => killAll(child, mark)));
 
+/** Every process: its number, its parent, and its command line, with its environment behind it if asked. */
+function processes(withEnv: boolean) {
+  const table = spawnSync("ps", [withEnv ? "axeww" : "axww", "-o", "pid=,ppid=,command="], { encoding: "utf-8", maxBuffer: 64 * 1024 * 1024 }).stdout ?? "";
+  const rows = table.split("\n").flatMap((line) => {
+    const [, pid, parent, text] = /^\s*(\d+)\s+(\d+)\s(.*)$/.exec(line) ?? [];
+    return pid ? [[Number(pid), { parent: Number(parent), text: text! }] as const] : [];
+  });
+  return new Map(rows);
+}
+
 /**
  * Stops a command and what it started. Three ways to find those programs,
  * because each one misses some: the process group, the parents, and a mark in
@@ -23,16 +33,15 @@ process.on("exit", () => running.forEach((mark, child) => killAll(child, mark)))
 function killAll(child: ChildProcess, mark: string) {
   if (child.pid === undefined) return;
   const pids = new Set([-child.pid]);
-  const parents = new Map<number, number>();
-  const table = spawnSync("ps", ["axeww", "-o", "pid=,ppid=,command="], { encoding: "utf-8", maxBuffer: 64 * 1024 * 1024 }).stdout ?? "";
-  for (const line of table.split("\n")) {
-    const [, pid, ppid, rest] = /^\s*(\d+)\s+(\d+)\s(.*)$/.exec(line) ?? [];
-    if (!pid) continue;
-    parents.set(Number(pid), Number(ppid));
-    if (rest!.includes(mark)) pids.add(Number(pid));
+  const plain = processes(false);
+  const all = processes(true);
+  for (const [pid, { text }] of all) {
+    // Only the environment counts. A command can put its mark in a file name, and then your editor has it as an argument.
+    const line = plain.get(pid)?.text;
+    if (line !== undefined && text.startsWith(line) && text.slice(line.length).split(" ").includes(mark)) pids.add(pid);
   }
-  for (const pid of parents.keys()) {
-    for (let up = parents.get(pid), i = 0; up && i < 100; up = parents.get(up), i++) if (up === child.pid || pids.has(up)) pids.add(pid);
+  for (const pid of all.keys()) {
+    for (let up = all.get(pid)?.parent, i = 0; up && i < 100; up = all.get(up)?.parent, i++) if (up === child.pid || pids.has(up)) pids.add(pid);
   }
   for (const pid of pids) {
     if (pid === process.pid) continue;

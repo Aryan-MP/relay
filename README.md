@@ -15,12 +15,12 @@ The loop around a model fits on one page. What happens when the context is full,
 
 | What goes wrong | What Relay does | Tested by |
 |---|---|---|
-| The conversation gets too long | Old tool outputs are cleared rarely and many at once, so the provider's prompt cache keeps working. If that isn't enough, the conversation is summarized, and the user's own words stay | every possible cut of a session, at five budgets, against the API's pairing rules |
+| The conversation gets too long | Old tool outputs are cleared rarely and many at once, so the provider's prompt cache keeps working. If that isn't enough, the conversation is summarized. The user's first message and newest ones stay next to the summary, long ones shortened | every possible cut of a session, at five budgets, against the API's pairing rules |
 | The process dies during a command | Each step is on disk before the next one starts. After `--resume` the model is told which command may or may not have run, and nothing is repeated by itself | `kill -9` in the middle of a command, and a session file cut at every byte |
 | One tool returns millions of characters | The model gets at most 30,000 characters, start and end, and a file to look up the rest | a 20 MB file |
-| A command wants more than the project | The operating system stops it: no network, no `.env`, no home folder, no writing outside the project, and no changes to `.git` or to files that other programs run later | 27 attempts from inside the sandbox |
+| A command wants more than the project | The operating system stops it: no network, no `.env`, no home folder, no writing outside the project, and no changes to `.git` or to files that are known to run by themselves later, such as `.npmrc` and editor tasks | 31 attempts from inside the sandbox |
 | A command never ends, or hides from the time limit | Its whole process tree is stopped, also programs that left the group | programs that leave their group, and then their parent |
-| The project itself is hostile | Its settings can lower two limits and nothing else. It can't bring its own sessions, MCP programs or a `.env`, and its links don't lead out | the attacks in [`attacks.test.ts`](test/attacks.test.ts) |
+| The project itself is hostile | Its settings can lower two limits and nothing else. It can't bring its own sessions, MCP programs or a `.env`, and its links don't lead out, also when they are swapped while a file is being opened | the attacks in [`attacks.test.ts`](test/attacks.test.ts) |
 | A question to the user hides half of the command | Control characters become visible, and a command is never shortened | an escape sequence that clears the line |
 | The model never finishes | It stops after 50 steps, and "go on" continues | a model that calls the same tool forever |
 | The connection breaks halfway through an answer | The half answer is thrown away and the step is done again, twice at most | a server that hangs up |
@@ -68,7 +68,7 @@ relay run "why does the build fail?"      # one task; can only read
 relay run "fix the failing test" --auto   # may change files and run sandboxed commands
 ```
 
-`--trace steps.jsonl` writes one line per step with times and token counts, without the contents. `--json` prints the result for a script. The exit code is 0 when it is done, 1 for an error, 2 at the step limit.
+`--trace steps.jsonl` writes one line per step with times, sizes, token counts and tool names, and no other text. `--json` prints the result for a script. The exit code is 0 when it is done, 1 for an error, 2 at the step limit.
 
 ## How it works
 
@@ -87,7 +87,7 @@ flowchart TD
 
 - **[`engine.ts`](src/engine.ts)** is the loop. It knows nothing about screens: it reports events and asks questions. The terminal interface, `relay run` and the tests use the same one.
 - **[`context.ts`](src/context.ts)** follows the size of the conversation. At 60% of the budget it clears old outputs, if that frees at least 15%. At 85% it asks for a summary, as one more question at the end of the same conversation, so that request is cached too.
-- **[`journal.ts`](src/journal.ts)** is a file that is only added to, in `~/.relay/projects/`. A line "this is running" goes in before each tool, and its result after. A call without a result is what a crash looks like.
+- **[`journal.ts`](src/journal.ts)** is a file that is only added to, in `~/.relay/projects/`. Only one Relay at a time can have it open; the lock is SQLite's, because the system releases it when a process dies. A line "this is running" goes in before each tool, and its result after. A call without a result is what a crash looks like.
 - **[`sandbox.ts`](src/sandbox.ts)** sets up [sandbox-runtime](https://github.com/anthropics/sandbox-runtime), which uses Seatbelt on macOS and bubblewrap on Linux. Each session gets an empty home folder of its own.
 - **[`permissions.ts`](src/permissions.ts)** decides what asks. Reading is free. Changes and commands ask, or run by themselves with `--auto`. Secrets, MCP tools and commands without a sandbox ask a person, and in a script the answer is no.
 
@@ -112,10 +112,11 @@ A project can have its own `.relay/settings.json`, with `contextTokens` and `max
 ## Known limits
 
 - **Not tried with a real model since the rewrite.** 0.1 ran against a real one. 1.0 has only run against the local stand-in, which checks the pairing rules I know of.
-- **The sandbox doesn't make the result safe.** Code that the agent writes runs with all your rights when you start it yourself. Read the changes first.
+- **The sandbox doesn't make the result safe.** Code that the agent writes runs with all your rights when you start it yourself. Read the changes first. That includes `package.json`: a command may change its scripts, because that is normal work.
 - **The sandbox can read more than the project:** system files, installed tools, and other folders outside your home folder.
 - **On macOS, a command can read the environment that other programs were started with**, Relay's included. No sandbox rule I tried prevents it. So keep the key in `~/.relay/env`; Relay warns you if it finds it in the environment.
 - **On macOS, a program can outlive its command** if it sets out to hide. It stays in the sandbox.
+- **Creating a file can leave empty folders outside the project**, if a program swaps a folder for a link at that moment. The file itself is not created.
 - **On Linux, a command can create files such as `.vscode/tasks.json` in a subfolder**, or a new repository. What is there when Relay starts is protected, up to six folders deep. On macOS all of it is.
 - **Commands can't commit**, because `.git` is read-only for them. That part is yours.
 - **MCP servers run outside the sandbox**, as you. Only add servers you trust.
@@ -135,7 +136,7 @@ npm run bench      # the table above, for this version
 
 To compare with the old version: `git worktree add ../relay-v0 v0.1.0`, `npm ci` in that folder, then `npm run bench -- --v0 ../relay-v0`. Add `--look-back 4` for the model that needs earlier files again.
 
-An independent review by a second model found 15 problems in the first draft of 1.0, among them two ways out of the sandbox. They are fixed, and most are now tests.
+A second model reviewed 1.0 twice, and tried to break it. The first round found 15 problems, among them two ways out of the sandbox. The second found 10 more, and showed that one of my fixes could be beaten by swapping folders fast enough. What could be fixed is fixed and mostly covered by tests. What could not is in the list above.
 
 Built together with Claude Code. I planned it, decided and checked; most of the code of 1.0 was written by the model.
 

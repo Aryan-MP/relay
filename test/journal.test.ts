@@ -1,7 +1,7 @@
 import { test } from "node:test";
 import assert from "node:assert/strict";
 import { spawn } from "node:child_process";
-import { appendFileSync, existsSync, readFileSync, readdirSync, statSync, writeFileSync } from "node:fs";
+import { appendFileSync, existsSync, readFileSync, readdirSync, statSync, utimesSync, writeFileSync } from "node:fs";
 import { join } from "node:path";
 import { setTimeout as sleep } from "node:timers/promises";
 import { dataDir, Journal } from "../src/journal.js";
@@ -38,8 +38,8 @@ test("cut at any byte, the file still opens and the history is one the API accep
   journal.close();
   const path = fileOf(dir);
   const bytes = readFileSync(path);
-  const firstLine = bytes.indexOf(10) + 1;
-  for (let length = firstLine; length <= bytes.length; length++) {
+  const said = bytes.indexOf(10, bytes.indexOf(10) + 1); // from where there is a message to come back to
+  for (let length = said; length <= bytes.length; length++) {
     writeFileSync(path, bytes.subarray(0, length));
     const again = Journal.latest(dir)!;
     assert.equal(problemWith(again.history), null, `cut at ${length}`);
@@ -64,12 +64,36 @@ test("a file that isn't a session is skipped", () => {
   }
 });
 
-test("one session can't be open twice, and a lock left by a crash doesn't matter", () => {
+test("one session can't be open twice, also when several start at the same moment", async () => {
   const dir = project();
   const journal = Journal.create(dir);
+  journal.add({ role: "user", content: "hi" });
   assert.throws(() => Journal.latest(dir), /still open in another Relay/);
-  writeFileSync(`${fileOf(dir)}.lock`, "99999999"); // no such process
-  assert.equal(Journal.latest(dir)!.id, journal.id);
+  journal.close();
+  const code = `import { Journal } from ${JSON.stringify(new URL("../src/journal.ts", import.meta.url).href)};
+    await new Promise((r) => setTimeout(r, Number(process.argv[2]) - Date.now()));
+    try { Journal.latest(process.argv[1]); console.log("mine"); setTimeout(() => {}, 1500); } catch (err) { console.log(err.message); }`;
+  const at = String(Date.now() + 1_500);
+  const answers = await Promise.all(Array.from({ length: 6 }, async () => {
+    const child = spawn(process.execPath, ["--import", import.meta.resolve("tsx"), "--input-type=module", "-e", code, dir, at], { stdio: ["ignore", "pipe", "inherit"] });
+    let out = "";
+    child.stdout.on("data", (d) => (out += d));
+    await new Promise((resolve) => child.once("close", resolve));
+    return out.trim();
+  }));
+  assert.deepEqual(answers.sort(), ["This session is still open in another Relay.", "This session is still open in another Relay.", "This session is still open in another Relay.", "This session is still open in another Relay.", "This session is still open in another Relay.", "mine"]);
+});
+
+test("a session in which nobody said anything doesn't hide the one before it", () => {
+  const dir = project();
+  const work = Journal.create(dir);
+  work.add({ role: "developer", content: "rules" }, { role: "user", content: "the work" });
+  work.close();
+  const path = fileOf(dir);
+  writeFileSync(join(dir, "zz.jsonl"), '{"type":"start","id":"zz","at":"","version":1}\n{"type":"items","items":[{"role":"developer","content":"rules"}]}\n');
+  const past = new Date(Date.now() - 60_000);
+  utimesSync(path, past, past);
+  assert.equal(Journal.latest(dir)!.id, work.id);
 });
 
 test("a write that fails halfway costs that entry and nothing after it", () => {

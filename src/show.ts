@@ -8,8 +8,8 @@ import type { Event } from "./types.js";
 export const printable = (text: string): string =>
   text
     .replace(/\r\n/g, "\n")
-    // Control and format characters, and letters that are drawn as nothing.
-    .replace(/(?![\n\t])[\p{Cc}\p{Cf}\u2028\u2029\u115f\u1160\u3164\uffa0\u2800]/gu, (c) => `\\u{${c.codePointAt(0)!.toString(16)}}`);
+    // Control and format characters, and letters that are drawn as nothing. U+FE0F stays: it is part of many emoji.
+    .replace(/(?![\n\t])[\p{Cc}\p{Cf}\u2028\u2029\u115f\u1160\u3164\uffa0\u2800\u034f\u17b4\u17b5\u180b-\u180d\u180f\ufe00-\ufe0e\u{e0100}-\u{e01ef}]/gu, (c) => `\\u{${c.codePointAt(0)!.toString(16)}}`);
 
 const cut = (text: string, max: number) => (text.length > max ? `${text.slice(0, max)}… (${text.length} characters)` : text);
 
