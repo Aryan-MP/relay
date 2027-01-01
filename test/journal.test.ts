@@ -72,7 +72,7 @@ test("one session can't be open twice, also when several start at the same momen
   journal.close();
   const code = `import { Journal } from ${JSON.stringify(new URL("../src/journal.ts", import.meta.url).href)};
     await new Promise((r) => setTimeout(r, Number(process.argv[2]) - Date.now()));
-    try { Journal.latest(process.argv[1]); console.log("mine"); setTimeout(() => {}, 1500); } catch (err) { console.log(err.message); }`;
+    try { globalThis.held = Journal.latest(process.argv[1]); console.log("mine"); setTimeout(() => {}, 1500); } catch (err) { console.log(err.message); }`;
   const at = String(Date.now() + 1_500);
   const answers = await Promise.all(Array.from({ length: 6 }, async () => {
     const child = spawn(process.execPath, ["--import", import.meta.resolve("tsx"), "--input-type=module", "-e", code, dir, at], { stdio: ["ignore", "pipe", "inherit"] });

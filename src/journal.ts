@@ -34,6 +34,7 @@ const BUSY = 5;
  * Two Relays in one session would answer the same call twice. SQLite is here
  * only for its lock, which the system releases when a process dies, however it
  * dies. A file with a process number in it needs guesses about old numbers.
+ * The lock also goes when nothing refers to the journal any more, so keep it.
  */
 function lock(path: string): DatabaseSync {
   const db = new DatabaseSync(`${path}.lock`, { timeout: 500 }); // two at the same moment: one of them has to wait, or both give up
