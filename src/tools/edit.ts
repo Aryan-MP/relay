@@ -18,12 +18,14 @@ export const editFileTool: ToolDef = {
   },
   strict: true,
   execute({ path, old_string, new_string }: { path: string; old_string: string; new_string: string }) {
+    if (old_string === "") return "error: old_string is empty";
     const resolved = resolveInJail(path);
     const content = readFileSync(resolved, "utf-8");
     const occurrences = content.split(old_string).length - 1;
     if (occurrences === 0) return `error: old_string not found in ${path}`;
     if (occurrences > 1) return `error: old_string appears ${occurrences} times in ${path}, must be unique`;
-    writeFileSync(resolved, content.replace(old_string, new_string), "utf-8");
+    // A function, because a plain string would expand "$&" and friends.
+    writeFileSync(resolved, content.replace(old_string, () => new_string), "utf-8");
     return `edited ${path}`;
   },
 };
