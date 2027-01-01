@@ -1,27 +1,32 @@
-import { test } from "node:test";
+import { after, test } from "node:test";
 import assert from "node:assert/strict";
-import { fileURLToPath } from "node:url";
-import { loadMcpTools } from "../src/tools/mcp.js";
+import { connectMcp } from "../src/tools/mcp.js";
+import { say, use } from "./fake-api.js";
+import { start } from "./helpers.js";
 
-const fixture = (name: string) => fileURLToPath(new URL(name, import.meta.url));
+const repo = new URL("..", import.meta.url).pathname;
+const server = { command: process.execPath, args: ["--import", "tsx", `${repo}test/mcp-server.ts`], env: { TOKEN_FOR_SERVER: "x" } };
+process.env.RELAY_API_KEY = "sk-very-secret";
 
-test("discovers and calls a tool in the toy server, which always needs permission", async () => {
-  const connection = await loadMcpTools(process.execPath, [fixture("../mcp-servers/toy-server.ts")]);
-  try {
-    const [tool] = connection.tools;
-    assert.equal(tool!.name, "get_current_time");
-    assert.equal(tool!.readOnly, false);
-    assert.match(await tool!.execute({}), /^\d{4}-\d\d-\d\dT/);
-  } finally {
-    await connection.close();
-  }
+test("a server's tools work, their failures are failures, and they always ask", async () => {
+  const connection = await connectMcp("test", server, repo, 500);
+  after(() => connection.close());
+  const tool = (name: string) => connection.tools.find((t) => t.name === `mcp__test__${name}`)!;
+  const context = { root: repo, signal: new AbortController().signal, callId: "c", sandbox: null, passEnv: [] };
+  const seen = await tool("environment").execute({}, context);
+  assert.match(seen, /TOKEN_FOR_SERVER/);
+  assert.doesNotMatch(seen, /RELAY_API_KEY/);
+  await assert.rejects(async () => tool("broken").execute({}, context), /disk is full/);
+  await assert.rejects(async () => tool("hang").execute({}, context), /time/i);
+  assert.equal(tool("environment").access({}, context).kind, "ask");
 });
 
-test("a server that never answers fails after the timeout instead of hanging", async () => {
-  const connection = await loadMcpTools(process.execPath, [fixture("fixtures/hanging-server.ts")], 300);
-  try {
-    await assert.rejects(async () => connection.tools[0]!.execute({}), /timed out/i);
-  } finally {
-    await connection.close();
-  }
+test("a server that doesn't start is reported, and the rest works", async () => {
+  // The working folder is the project, so the good server needs Relay's own one to find tsx.
+  const { engine, events } = await start(repo, [{ items: use(["mcp__good__broken", {}]) }, { items: say("ok") }], {
+    settings: { mcpServers: { bad: { command: "/no/such/program", args: [], env: {} }, good: server }, allowTools: ["mcp__good__broken"] },
+  });
+  assert.match(events.find((e) => e.type === "warning" && /"bad" did not start/.test(e.text)).text, /ENOENT/);
+  await engine.send("go");
+  assert.match(engine.history.find((i) => i.type === "function_call_output")!.output, /^error: disk is full/);
 });

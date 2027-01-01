@@ -1,31 +1,37 @@
 {
   "name": "relay",
-  "version": "0.1.0",
-  "description": "A coding-agent harness built from scratch: streaming, tools, permissions, compaction, sessions, sandboxing, and MCP extensibility.",
-  "main": "src/tui.tsx",
+  "version": "1.0.0",
+  "description": "A small coding agent, built to survive a full context, a crash and a bad command.",
   "license": "MIT",
   "type": "module",
   "scripts": {
-    "dev": "tsx src/tui.tsx",
-    "dev:cli": "tsx src/cli.ts",
+    "dev": "tsx src/main.ts",
     "typecheck": "tsc --noEmit",
-    "test": "node --import tsx --test \"test/*.test.ts\""
+    "test": "node --import tsx --test \"test/*.test.ts\"",
+    "build": "tsc -p tsconfig.build.json",
+    "bench": "tsx bench/context.ts"
   },
   "dependencies": {
-    "@modelcontextprotocol/sdk": "^1.30.0",
-    "dotenv": "^17.4.2",
-    "ink": "^7.1.1",
+    "@anthropic-ai/sandbox-runtime": "^0.0.84",
+    "@modelcontextprotocol/client": "^2.6.0",
+    "@modelcontextprotocol/server": "^2.6.0",
+    "ink": "^8.0.0",
     "ink-text-input": "^6.0.0",
-    "openai": "^7.4.0",
-    "react": "^19.2.8"
+    "openai": "^7.83.0",
+    "react": "^19.3.1",
+    "zod": "^4.6.7"
   },
   "devDependencies": {
-    "@types/node": "^26.2.0",
-    "@types/react": "^19.2.18",
-    "tsx": "^4.23.12",
-    "typescript": "^7.0.2"
+    "@types/node": "^24.19.5",
+    "@types/react": "^19.3.4",
+    "tsx": "^4.23.18",
+    "typescript": "^7.1.2"
   },
-  "allowScripts": {
-    "esbuild@0.28.2": true
+  "private": true,
+  "bin": {
+    "relay": "dist/main.js"
+  },
+  "engines": {
+    "node": ">=24"
   }
 }

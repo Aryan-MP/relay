@@ -1,125 +1,139 @@
-// Drives the real Engine and the real OpenAI client against a local HTTP
-// server that replays scripted Responses API streams. No key, no network.
-import { after, before, beforeEach, test } from "node:test";
+import { test } from "node:test";
 import assert from "node:assert/strict";
-import { createServer } from "node:http";
-import type { AddressInfo } from "node:net";
 import { existsSync, readFileSync, writeFileSync } from "node:fs";
-import { useTempProject } from "./helpers.js";
-import { Engine, type EngineHooks } from "../src/engine.js";
+import { join } from "node:path";
+import { problemWith, say, use } from "./fake-api.js";
+import { project, start } from "./helpers.js";
 
-useTempProject();
+const read = (path: string) => ["read_file", { path, offset: null, limit: null }] as [string, unknown];
 
-type Reply = { output: any[]; tokens?: number } | { status: number };
-let replies: Reply[] = [];
-let requests: any[] = [];
-
-const message = (text: string) => ({
-  type: "message", id: "msg", role: "assistant", status: "completed",
-  content: [{ type: "output_text", text, annotations: [] }],
-});
-const toolCall = (id: string, name: string, args: unknown) => ({
-  type: "function_call", id: `fc_${id}`, call_id: id, name, status: "completed",
-  arguments: typeof args === "string" ? args : JSON.stringify(args),
+test("runs tools and returns the answer", async () => {
+  const root = project({ "a.txt": "hello" });
+  const { engine, api, outputs } = await start(root, [{ items: use(read("a.txt")) }, { items: say("It says hello") }]);
+  assert.deepEqual(await engine.send("what is in a.txt?"), { status: "done", text: "It says hello", steps: 2 });
+  assert.deepEqual(outputs(), ["1\thello"]);
+  assert.equal(api.requests[1]!.store, false);
+  assert.deepEqual(api.requests[1]!.tools, api.requests[0]!.tools);
 });
 
-const api = createServer((req, res) => {
-  let body = "";
-  req.on("data", (chunk) => (body += chunk));
-  req.on("end", () => {
-    const request = JSON.parse(body);
-    requests.push(request);
-    const reply = replies.shift() ?? { status: 400 };
-    if ("status" in reply) {
-      res.writeHead(reply.status, { "content-type": "application/json" });
-      return res.end(JSON.stringify({ error: { message: "scripted failure" } }));
-    }
-    const input = reply.tokens ?? 10;
-    const response = {
-      id: "resp", object: "response", status: "completed", model: "fake", output: reply.output,
-      usage: { input_tokens: input, output_tokens: 1, total_tokens: input + 1 },
-    };
-    if (!request.stream) {
-      res.writeHead(200, { "content-type": "application/json" });
-      return res.end(JSON.stringify(response));
-    }
-    res.writeHead(200, { "content-type": "text/event-stream" });
-    const send = (event: any) => res.write(`event: ${event.type}\ndata: ${JSON.stringify(event)}\n\n`);
-    send({ type: "response.created", sequence_number: 0, response: { ...response, status: "in_progress", output: [] } });
-    reply.output.forEach((item, i) => {
-      send({ type: "response.output_item.added", sequence_number: i + 1, output_index: i, item });
-      send({ type: "response.output_item.done", sequence_number: i + 1, output_index: i, item });
-    });
-    send({ type: "response.completed", sequence_number: 99, response });
-    res.end();
+test("a wrong call goes back to the model as an error, and the session stays valid", async () => {
+  const { engine, outputs } = await start(project(), [
+    { items: use(["read_file", '{"path": '], ["no_such_tool", {}], ["read_file", { path: 7, offset: null, limit: null }], read("../../etc/passwd"), read("gone.txt")) },
+    { items: say("sorry") },
+  ]);
+  assert.equal((await engine.send("go")).status, "done");
+  const expected = [/not a JSON object/, /no tool called no_such_tool/, /path must be string/, /outside the project/, /ENOENT/];
+  outputs().forEach((output, i) => assert.match(output, expected[i]!));
+  assert.equal(outputs().length, 5);
+});
+
+test("a model that never finishes is stopped, and can go on", async () => {
+  const root = project({ "a.txt": "x" });
+  const { engine, api } = await start(root, () => ({ items: use(read("a.txt")) }), { settings: { maxSteps: 7 } });
+  assert.deepEqual(await engine.send("loop"), { status: "step-limit", text: "", steps: 7 });
+  assert.equal(api.requests.length, 7);
+  api.reply = () => ({ items: say("finished") });
+  assert.equal((await engine.send("go on")).text, "finished");
+});
+
+test("one huge output can't fill the context", async () => {
+  const root = project({ "big.txt": "word ".repeat(4_000_000) });
+  const { engine, outputs } = await start(root, [{ items: use(read("big.txt"), ["grep_files", { pattern: "word", glob: "*" }]) }, { items: say("ok") }]);
+  await engine.send("read it");
+  for (const output of outputs()) assert.ok(output.length <= 31_000, `${output.length} characters`);
+});
+
+test("a broken connection is tried again, and the half answer is not kept", async () => {
+  const { engine, api, events } = await start(project(), [{ breakAfter: "The answer is 4" }, { items: say("The answer is 42") }]);
+  assert.equal((await engine.send("?")).text, "The answer is 42");
+  assert.equal(events.filter((e) => e.type === "retry").length, 1);
+  assert.doesNotMatch(JSON.stringify(engine.history), /is 4"/);
+  assert.equal(api.requests.length, 2);
+});
+
+test("an answer that is cut off keeps its text and drops the half tool call", async () => {
+  const { engine } = await start(project(), [
+    { items: [...say("I will now"), ...use(["write_file", '{"path":"a'])], cutOff: "max_output_tokens" },
+    { items: say("better") },
+  ]);
+  const first = await engine.send("go");
+  assert.equal(first.status, "cut-off");
+  assert.match(first.text, /I will now\n\[cut off: max_output_tokens\]/);
+  assert.equal(problemWith([...engine.history]), null);
+  assert.equal((await engine.send("again")).text, "better");
+});
+
+test("cancelling while the model thinks leaves a session that works", async () => {
+  const { engine, api } = await start(project(), () => ({ hang: true }));
+  assert.equal((await engine.send("go", AbortSignal.timeout(150))).status, "cancelled");
+  api.reply = () => ({ items: say("hi") });
+  assert.equal((await engine.send("still there?")).text, "hi");
+});
+
+test("cancelling during a command stops it, and the calls after it don't run", async () => {
+  const root = project();
+  const { engine, api, outputs } = await start(
+    root,
+    [{ items: use(["run_command", { command: "sleep 30", timeout_seconds: null }], ["write_file", { path: "after.txt", content: "x" }]) }],
+    { settings: { allowTools: [] }, ask: async () => "yes" },
+  );
+  const started = Date.now();
+  assert.equal((await engine.send("go", AbortSignal.timeout(300))).status, "cancelled");
+  assert.ok(Date.now() - started < 3_000);
+  assert.match(outputs()[0]!, /cancelled by the user; the command was stopped/);
+  assert.match(outputs()[1]!, /cancelled by the user before it ran/);
+  assert.equal(existsSync(join(root, "after.txt")), false);
+  api.reply = () => ({ items: say("ok") });
+  assert.equal((await engine.send("next")).status, "done");
+});
+
+test("old outputs are cleared in one go, and rarely", async () => {
+  const root = project({ "a.txt": "yyyyyyy\n".repeat(1_000) });
+  const { engine, api, events } = await start(root, (_r, i) => ({ items: i < 40 ? use(read("a.txt")) : say("done") }), {
+    settings: { contextTokens: 40_000 },
   });
+  assert.equal((await engine.send("read it 40 times")).status, "done");
+  const cleared = events.filter((e) => e.type === "cleared");
+  assert.ok(cleared.length >= 2 && cleared.length <= 10, `${cleared.length} times`);
+  for (const e of cleared) assert.ok(e.before - e.after > 5_000, "each time frees a lot");
+  assert.ok(Math.max(...api.usage.map((u) => u.input)) < 40_000, "the budget holds");
 });
 
-before(async () => {
-  await new Promise<void>((resolve) => api.listen(0, "127.0.0.1", resolve));
-  process.env.FOUNDRY_ENDPOINT = `http://127.0.0.1:${(api.address() as AddressInfo).port}`;
-  process.env.FOUNDRY_API_KEY = "test";
-  process.env.FOUNDRY_DEPLOYMENT = "fake";
-});
-after(() => api.close());
-beforeEach(() => {
-  replies = [];
-  requests = [];
-});
-
-const hooks: EngineHooks = {
-  onTextDelta() {}, onToolCallStart() {}, onToolResult() {}, onToolDenied() {}, onUsage() {}, onCompaction() {},
-};
-const no = async () => "n";
-const outputs = (engine: Engine) =>
-  (engine.history as any[]).filter((i) => i.type === "function_call_output").map((i) => i.output);
-
-test("a denied write changes nothing and the model is told", async () => {
-  const engine = new Engine(false);
-  replies = [{ output: [toolCall("1", "write_file", { path: "x.txt", content: "x" })] }, { output: [message("ok")] }];
-  await engine.sendMessage("write", no, hooks);
-  assert.equal(existsSync("x.txt"), false);
-  assert.deepEqual(outputs(engine), ["error: permission denied by user"]);
-  assert.match(JSON.stringify(requests[1].input), /permission denied by user/);
+test("when clearing isn't enough, the conversation is summarized and goes on", async () => {
+  const root = project();
+  let n = 0;
+  const { engine, api, events } = await start(
+    root,
+    (request) => {
+      if (request.tool_choice === "none") return { items: say("SUMMARY: the code is 4711") };
+      return { items: say("words ".repeat(700) + n++) };
+    },
+    { settings: { contextTokens: 8_000 } },
+  );
+  for (let i = 0; i < 12; i++) await engine.send(`question ${i}`);
+  const summaries = events.filter((e) => e.type === "summarized");
+  assert.ok(summaries.length >= 1 && summaries.length <= 4, `${summaries.length} summaries`);
+  for (const s of summaries) assert.ok(s.usage.cached / s.usage.input > 0.5, "the summary request uses the cache");
+  assert.match(JSON.stringify(api.requests.at(-1)!.input), /the code is 4711/);
+  assert.match(JSON.stringify(api.requests.at(-1)!.input), /question 0/, "the user's words stay");
+  const file = readFileSync(join(root, ".relay/sessions", `${engine.session.id}.jsonl`), "utf-8");
+  assert.ok(file.length > JSON.stringify(engine.history).length, "the original is still on disk");
 });
 
-test("malformed tool arguments go back to the model as an error", async () => {
-  const engine = new Engine(false);
-  replies = [{ output: [toolCall("1", "read_file", '{"path": ')] }, { output: [message("sorry")] }];
-  await engine.sendMessage("read", no, hooks);
-  assert.match(outputs(engine)[0], /^error: .*not valid JSON/);
-  assert.equal(requests.length, 2);
+test("when the model's real limit is lower than the budget, Relay makes room and goes on", async () => {
+  const root = project({ "a.txt": "zzzzzzz\n".repeat(2_500) });
+  const limit = 12_000;
+  const { engine, events } = await start(root, (request, i) => {
+    if (JSON.stringify(request.input).length / 4 > limit) return { status: 400, code: "context_length_exceeded", message: "too long" };
+    return { items: i < 6 ? use(read("a.txt")) : say("done") };
+  });
+  assert.equal((await engine.send("go")).status, "done");
+  assert.match(events.find((e) => e.type === "warning" && /can't take/.test(e.text)).text, /lower contextTokens/);
 });
 
-test("when the API fails after a tool ran, the finished work is on disk and the session goes on", async () => {
-  writeFileSync("notes.txt", "remember me");
-  const engine = new Engine(false);
-  replies = [{ output: [toolCall("1", "read_file", { path: "notes.txt" })] }, { status: 400 }];
-  await assert.rejects(engine.sendMessage("read", no, hooks));
-
-  const resumed = new Engine(true);
-  assert.equal(resumed.session.id, engine.session.id);
-  assert.match(outputs(resumed)[0], /remember me/);
-  replies = [{ output: [message("back")] }];
-  await resumed.sendMessage("continue", no, hooks);
-  assert.match(JSON.stringify(requests.at(-1).input), /remember me/);
-});
-
-test("compaction keeps the original items in the session file", async () => {
-  const engine = new Engine(false);
-  for (const text of ["first-question", "second", "third"]) {
-    replies.push({ output: [message(`answer to ${text}`)], tokens: text === "third" ? 5000 : 10 });
-    await engine.sendMessage(text, no, hooks);
-  }
-  replies = [{ output: [message("SUMMARY")] }, { output: [message("fourth answer")] }];
-  await engine.sendMessage("fourth", no, hooks);
-  assert.doesNotMatch(JSON.stringify(engine.history), /first-question/);
-  assert.match(JSON.stringify(engine.history), /SUMMARY/);
-  assert.match(readFileSync(`.harness/sessions/${engine.session.id}.json`, "utf-8"), /first-question/);
-});
-
-test("starts its own MCP server from any working directory", async () => {
-  const engine = new Engine(false);
-  assert.deepEqual(await engine.init(), ["get_current_time"]);
-  await engine.shutdown();
+test("project instructions come from AGENTS.md", async () => {
+  const root = project();
+  writeFileSync(join(root, "AGENTS.md"), "Use tabs.");
+  const { engine } = await start(root, []);
+  assert.match(engine.history[0]!.content, /Use tabs\./);
 });

@@ -16,12 +16,23 @@ jobs:
         os: [ubuntu-latest, macos-latest]
     runs-on: ${{ matrix.os }}
     timeout-minutes: 10
+    env:
+      # A missing sandbox must fail here, not be skipped.
+      RELAY_REQUIRE_SANDBOX: "1"
     steps:
       - uses: actions/checkout@v7
       - uses: actions/setup-node@v7
         with:
           node-version: 24
           cache: npm
+      - if: runner.os == 'Linux'
+        name: what the sandbox needs on Linux
+        run: |
+          sudo apt-get update -q && sudo apt-get install -yq bubblewrap socat ripgrep
+          # Ubuntu 24.04 blocks the user namespaces that bubblewrap is built on.
+          sudo sysctl -w kernel.apparmor_restrict_unprivileged_userns=0
       - run: npm ci
       - run: npm run typecheck
       - run: npm test
+      - run: npm run build
+      - run: npm run bench
