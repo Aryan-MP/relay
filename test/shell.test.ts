@@ -1,39 +1,50 @@
 import { test } from "node:test";
 import assert from "node:assert/strict";
 import { existsSync } from "node:fs";
+import { join } from "node:path";
 import { setTimeout as sleep } from "node:timers/promises";
-import { useTempProject } from "./helpers.js";
 import { runShell } from "../src/tools/shell.js";
+import { project } from "./helpers.js";
 
-const root = useTempProject();
-
-test("runs in the project root and returns stdout and stderr", async () => {
-  assert.equal((await runShell("pwd")).trim(), root);
-  const both = await runShell("echo out; echo warn >&2");
-  assert.match(both, /out/);
-  assert.match(both, /warn/);
-  assert.equal(await runShell("true"), "(no output)");
+test("returns what was printed, or the exit code with what was printed", async () => {
+  const cwd = project();
+  assert.equal((await runShell("pwd", { cwd })).trim(), cwd);
+  assert.equal(await runShell("true", { cwd }), "(no output)");
+  await assert.rejects(runShell("echo partial; echo broken >&2; exit 3", { cwd }), (err: Error) => /^exit code 3\n/.test(err.message) && /partial/.test(err.message) && /broken/.test(err.message));
 });
 
-test("reports a failing command with its exit code and output", async () => {
-  const result = await runShell("echo partial; echo broken >&2; exit 3");
-  assert.match(result, /^error: command exited with code 3/);
-  assert.match(result, /partial/);
-  assert.match(result, /broken/);
+test("a command doesn't see the API key", async () => {
+  process.env.RELAY_API_KEY = process.env.OPENAI_API_KEY = "sk-very-secret";
+  process.env.MY_FLAG = "on";
+  const cwd = project();
+  assert.doesNotMatch(await runShell("env; echo $RELAY_API_KEY", { cwd }), /very-secret|MY_FLAG/);
+  assert.match(await runShell("env", { cwd, passEnv: ["MY_FLAG"] }), /MY_FLAG=on/);
 });
 
-test("kills the whole process tree on timeout, not only the shell", async () => {
+test("the time limit holds, also for programs that leave the process group", async () => {
+  const cwd = project();
   const started = Date.now();
-  const result = await runShell("sh -c 'sleep 1.5; touch survived' & wait", { timeoutMs: 300 });
-  assert.match(result, /^error: command timed out after 300ms/);
-  assert.ok(Date.now() - started < 1200, "should return at the timeout");
-  await sleep(1800);
-  assert.equal(existsSync("survived"), false, "the child outlived the timeout");
+  // setsid, by way of Python, because macOS has no setsid command.
+  const escape = `python3 -c "import os,time; os.setsid(); time.sleep(2); open('survived','w')"`;
+  await assert.rejects(runShell(`(sleep 2; touch survived) & ${escape} & wait`, { cwd, timeoutMs: 700 }), /stopped after 0.7 seconds/);
+  assert.ok(Date.now() - started < 2_000);
+  await sleep(2_200);
+  assert.equal(existsSync(join(cwd, "survived")), false);
 });
 
-test("stops runaway output and says so, without calling it a timeout", async () => {
-  const result = await runShell("yes", { timeoutMs: 5000, maxBytes: 10_000 });
-  assert.match(result, /^error: output exceeded 10000 bytes/);
-  assert.doesNotMatch(result, /timed out/);
-  assert.ok(result.length < 11_000);
+test("a program left in the background doesn't hold up the answer, and ends with the command", async () => {
+  const cwd = project();
+  const started = Date.now();
+  assert.match(await runShell("(sleep 1.5; touch survived) & echo started", { cwd }), /started/);
+  assert.ok(Date.now() - started < 1_300);
+  await sleep(1_700);
+  assert.equal(existsSync(join(cwd, "survived")), false);
+});
+
+test("endless output is stopped and reported as that", async () => {
+  await assert.rejects(runShell("yes", { cwd: project(), maxBytes: 10_000 }), /printed more than 10000 bytes/);
+});
+
+test("a command has no keyboard to wait for", async () => {
+  assert.equal(await runShell("cat", { cwd: project() }), "(no output)");
 });

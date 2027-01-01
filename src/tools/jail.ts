@@ -1,30 +1,24 @@
-import { lstatSync, realpathSync } from "node:fs";
-import { basename, dirname, join, resolve, sep } from "node:path";
+import { relative, sep } from "node:path";
+import { plainName } from "./inside.js";
 
-// Follows symlinks for the part of the path that exists, and keeps the rest
-// as is, so a file that is about to be created can be checked too. A symlink
-// to a missing target throws: writing through it would create the target.
-function realPathOf(path: string): string {
-  if (lstatSync(path, { throwIfNoEntry: false })) return realpathSync(path);
-  const parent = dirname(path);
-  return parent === path ? path : join(realPathOf(parent), basename(path));
-}
+/** The same files as isPrivate, for the sandbox. */
+export const PRIVATE_GLOBS = ["**/.env", "**/.env.*", "**/*.pem", "**/*.key", "**/id_rsa", "**/id_ed25519", "**/.npmrc", "**/.netrc"];
 
-export function isInJail(inputPath: string): boolean {
-  const root = realpathSync(process.cwd());
-  try {
-    const real = realPathOf(resolve(root, inputPath));
-    return real === root || real.startsWith(root + sep);
-  } catch {
-    return false;
-  }
-}
+/**
+ * What other programs run or trust by themselves, later and outside the
+ * sandbox. These are the ones I know of. package.json isn't here, because
+ * changing it is normal work.
+ */
+export const RUNS_ELSEWHERE = [
+  ".vscode", ".idea", ".zed", ".claude", ".cursor", ".devcontainer", ".mcp.json", ".exrc", ".nvim.lua",
+  ".husky", ".githooks", ".pre-commit-config.yaml", "lefthook.yml", ".lefthook.yml", ".gitmodules", ".gitconfig",
+  ".npmrc", ".yarnrc", ".yarnrc.yml", ".pnpmfile.cjs", ".pnpmfile.mjs", "bunfig.toml",
+  ".envrc", ".bashrc", ".bash_profile", ".zshrc", ".zshenv", ".zprofile", ".profile",
+];
 
-// Resolves a tool-provided path against the project root and rejects
-// anything that leaves it: "../", an absolute path elsewhere, or a symlink
-// that points outside. This is the whole working-directory jail: no
-// container, just a boundary check before any fs call.
-export function resolveInJail(inputPath: string): string {
-  if (!isInJail(inputPath)) throw new Error(`path escapes project root: "${inputPath}"`);
-  return realPathOf(resolve(realpathSync(process.cwd()), inputPath));
-}
+const names = (root: string, real: string) => relative(root, real).split(sep).map(plainName);
+
+/** Relay's own settings and git's insides: no tool may write there, with or without permission. */
+export const isProtected = (root: string, real: string): boolean => names(root, real).some((name) => name === ".relay" || name === ".git");
+
+export const runsElsewhere = (root: string, real: string): boolean => names(root, real).some((name) => RUNS_ELSEWHERE.includes(name));
