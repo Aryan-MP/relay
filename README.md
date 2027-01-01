@@ -15,9 +15,9 @@ A harness is fundamentally a loop around a stateless model API: the model has no
 - **Built-in tools**: `read_file`, `write_file`, `edit_file`, `glob_files`, `grep_files`, and a sandboxed `run_shell_command` (timeout + output cap).
 - **Permissions**: read-only tools run silently; anything that mutates state prompts for `[y]es / [n]o / [a]lways this session` before it's allowed to execute.
 - **Context compaction**: once a turn's token usage crosses a threshold, older history gets summarized into a condensed note while recent turns stay verbatim.
-- **Sessions**: every completed turn is checkpointed to disk (`.harness/sessions/`), so a session survives a process restart via `--resume`.
+- **Sessions**: every model response, with its tool results, is checkpointed to disk (`.harness/sessions/`), so a session survives a process restart via `--resume`.
 - **Config**: a `.harness/settings.json` loader, project-level overriding user-level, for compaction thresholds, pre-trusted tools, and project instructions.
-- **Sandboxing**: file tools are jailed to the project root; the shell tool is killed on timeout and capped on output size.
+- **Sandboxing**: file tools are jailed to the project root, symlinks included; a shell command is killed with the programs it started when it runs too long or prints too much.
 - **MCP extensibility**: a real external MCP server (`mcp-servers/toy-server.ts`), running as its own OS process, gets discovered at runtime and folded into the same tool registry as the built-in tools.
 
 ## Architecture
@@ -57,6 +57,7 @@ cp .env.example .env   # fill in your endpoint, deployment name, and API key
 npm run dev             # the Ink TUI
 npm run dev:cli         # plain-console fallback
 npm run typecheck       # tsc --noEmit
+npm test                # no API key needed
 ```
 
 Type `exit` in either interface to quit, or `--resume` to continue the most recently saved session:
@@ -65,13 +66,31 @@ Type `exit` in either interface to quit, or `--resume` to continue the most rece
 npm run dev -- --resume
 ```
 
+## How it fails
+
+`npm test` drives the real engine against a scripted local copy of the API, so it needs no key. The tests came after the first version. Writing them turned up these bugs, now fixed:
+
+| What went wrong | What happens now |
+|---|---|
+| `glob_files` and `grep_files` accepted absolute paths, so the model could read files outside the project without a permission prompt | Every match goes through the path jail |
+| A symlink inside the project led every file tool outside it | The jail checks the real path, also for files that don't exist yet |
+| A command that timed out was reported as killed while the programs it had started kept running | The whole process group is killed |
+| Too much output was reported as a timeout, and stderr never reached the model | The real reason is reported, with the output so far |
+| `edit_file` changed `$&` in new text into the old text | Text is written exactly as given |
+| Compaction could separate a tool call from its result, which the API rejects, and it summarized the system instructions away | The cut moves back to a safe point, and the instructions stay word for word |
+| One failed API request ended the program and lost the turn | The finished steps are on disk and the session goes on |
+| A damaged session file made `--resume` crash | It is skipped, and saves are atomic |
+
 ## Known limitations (by design, for now)
 
 This is a learning build, not a hardened product. Several gaps are named rather than fixed, because naming them was the point:
 
 - The shell tool's sandbox is a `cwd` restriction and a timeout, not real isolation. Nothing stops a command from reading outside the project root via an absolute path or `cd`.
-- Compaction is lossy: once older history is summarized, the original text is gone from the live session (though still recoverable from the saved session file on disk).
-- MCP tool calls have no timeout of their own. A hung external server hangs the harness with it.
+- Compaction is lossy: once older history is summarized, the model no longer sees the original text. The originals stay in the session file on disk, under `compacted`. The default threshold is only 800 tokens, so it starts early; set `compactionThresholdTokens` higher for real work.
+- A hung MCP server blocks the turn for up to 60 seconds before the call fails.
+- Read-only tools never ask, and that includes reading a `.env` file inside the project. What they read goes to the model provider.
+- A project's own `.harness/settings.json` can pre-trust tools, the shell included. Read that file before running Relay in a repository you don't trust.
+- The tests run on Linux and macOS. The Windows code path for killing a process tree is untested.
 - The permission system has no per-path rules or hard denies; every mutating tool call gets the same `[y]/[n]/[a]` gate.
 
 ## License
