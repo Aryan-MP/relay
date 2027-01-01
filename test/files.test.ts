@@ -2,14 +2,12 @@ import { test } from "node:test";
 import assert from "node:assert/strict";
 import { mkdirSync, readFileSync, symlinkSync, writeFileSync } from "node:fs";
 import { join } from "node:path";
-import type { ToolContext } from "../src/tools/types.js";
 import { MAX_OUTPUT, limitOutput } from "../src/tools/limit.js";
 import { readFileTool } from "../src/tools/read.js";
 import { globTool, grepTool } from "../src/tools/search.js";
 import { editFileTool, writeFileTool } from "../src/tools/write.js";
-import { project } from "./helpers.js";
+import { context, project } from "./helpers.js";
 
-const context = (root: string): ToolContext => ({ root, signal: new AbortController().signal, callId: "c1", sandbox: null, passEnv: [] });
 const read = (root: string, path: string, offset: number | null = null, limit: number | null = null) =>
   readFileTool.execute({ path, offset, limit }, context(root)) as string;
 
@@ -90,15 +88,19 @@ test("an edit changes exactly one place and nothing else", () => {
   assert.throws(() => edit("", "x"), /empty/);
 });
 
-test("a long output keeps its start and end, and the rest is in a file", () => {
+test("a long output keeps its start and end, and the rest is in a file", async () => {
   const root = project();
   const text = `START${"m".repeat(100_000)}END`;
-  const short = limitOutput(text, root, "../../call");
+  const c = context(root, { callId: "../../call" });
+  const short = limitOutput(text, c);
   assert.ok(short.length < MAX_OUTPUT + 300);
   assert.match(short, /^START/);
   assert.match(short, /END$/);
-  const path = short.match(/\.relay\/outputs\/\S+\.txt/)![0];
-  assert.equal(readFileSync(join(root, path), "utf-8"), text);
+  const path = short.match(/output:\S+\.txt/)![0];
+  assert.equal(readFileSync(join(c.outputs, path.slice(7)), "utf-8"), text);
+  assert.match(readFileTool.execute({ path, offset: null, limit: null }, c) as string, /^1\tSTART/);
+  assert.match(await grepTool.execute({ pattern: "END$", glob: path }, c), /:1: START/);
+  for (const out of ["output:../x", "output:/etc/passwd"]) assert.throws(() => readFileTool.execute({ path: out, offset: null, limit: null }, c), /outside/);
 });
 
 test("a pattern that would run for years is stopped", async () => {

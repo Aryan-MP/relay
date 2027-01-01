@@ -1,11 +1,13 @@
 import { realpathSync } from "node:fs";
-import { Budget, estimateTokens, SUMMARY_REQUEST, withSummary } from "./context.js";
-import { Journal } from "./journal.js";
+import { homedir } from "node:os";
+import { sep } from "node:path";
+import { Budget, estimateTokens, newestPart, SUMMARY_REQUEST, withSummary } from "./context.js";
+import { dataDir, Journal } from "./journal.js";
 import { isTooLong, Model } from "./model.js";
 import { Permissions, type Asker, type Mode } from "./permissions.js";
 import { startSandbox, type Sandbox } from "./sandbox.js";
 import { loadSettings, modelConfig, projectInstructions, type ModelConfig, type Settings } from "./settings.js";
-import { limitOutput } from "./tools/limit.js";
+import { limitOutput, MAX_OUTPUT } from "./tools/limit.js";
 import { connectMcp, type McpConnection } from "./tools/mcp.js";
 import { readFileTool } from "./tools/read.js";
 import { globTool, grepTool } from "./tools/search.js";
@@ -21,8 +23,9 @@ export interface EngineOptions {
   ask?: Asker;
   on?: Listener;
   model?: ModelConfig;
-  /** For tests: settings on top of the ones in the files. */
+  /** For tests: settings on top of the ones in the files, and another home folder. */
   settings?: Partial<Settings>;
+  home?: string;
 }
 
 export interface TurnResult {
@@ -30,6 +33,9 @@ export interface TurnResult {
   text: string;
   steps: number;
 }
+
+const MAX_SHRINKS = 6;
+const MIN_OUTPUT = 2_000;
 
 const BUILT_IN = [readFileTool, writeFileTool, editFileTool, globTool, grepTool, shellTool];
 
@@ -51,6 +57,7 @@ export class Engine {
 
   private constructor(
     readonly root: string,
+    private readonly outputs: string,
     readonly settings: Settings,
     private readonly journal: Journal,
     private readonly model: Model,
@@ -65,8 +72,12 @@ export class Engine {
   static async start(options: EngineOptions = {}): Promise<Engine> {
     const { resume = false, mode = "ask", ask = null, on = () => {} } = options;
     const root = realpathSync(options.root ?? process.cwd());
+    const home = realpathSync(options.home ?? homedir());
+    if (`${home}${sep}`.startsWith(root === sep ? sep : root + sep)) {
+      throw new Error("Start Relay in a project folder. Here it would get your whole home folder, with its own settings and your keys.");
+    }
     const config = options.model ?? modelConfig();
-    const loaded = loadSettings(root);
+    const loaded = loadSettings(root, home);
     const settings = { ...loaded.settings, ...options.settings };
     for (const text of loaded.warnings) on({ type: "warning", text });
 
@@ -91,12 +102,14 @@ export class Engine {
       }
     }
 
-    const journal = (resume && Journal.latest(root)) || Journal.create(root);
+    const sessions = dataDir(root, "sessions", home);
+    const journal = (resume && Journal.latest(sessions)) || Journal.create(sessions);
     if (!journal.history.length) {
       journal.add({ role: "developer", content: systemPrompt(root, settings.instructions, projectInstructions(root)) });
     }
     return new Engine(
       root,
+      dataDir(root, "outputs", home),
       settings,
       journal,
       new Model(config, { reasoning: settings.reasoning, store: settings.store, cacheKey: journal.id }),
@@ -129,6 +142,7 @@ export class Engine {
     if (this.busy) throw new Error("Relay is still working on the last message");
     this.busy = true;
     try {
+      this.journal.settle(); // in case the last turn ended in an error
       this.journal.add({ role: "user", content: text });
       return await this.loop(signal);
     } finally {
@@ -147,7 +161,8 @@ export class Engine {
         if (signal.aborted) return { status: "cancelled", text: "", steps: step - 1 };
         throw err;
       }
-      this.emit({ type: "step", step, usage: answer.usage, ms: Date.now() - started });
+      const usage = answer.usage ?? { input: estimateTokens(this.journal.history) + estimateTokens(this.schemas()), cached: 0, output: estimateTokens(answer.items) };
+      this.emit({ type: "step", step, usage, ms: Date.now() - started });
 
       if (answer.cutOff) {
         // The last item may be half a tool call. Only the text is safe to keep.
@@ -155,27 +170,27 @@ export class Engine {
         return { status: "cut-off", text: `${answer.text}\n[cut off: ${answer.cutOff}]`.trim(), steps: step };
       }
       this.journal.add(...answer.items);
-      this.budget.record(this.journal.history, answer.usage.input + answer.usage.output);
+      this.budget.record(this.journal.history, usage.input + usage.output);
 
       const calls = answer.items.filter((item) => item.type === "function_call");
       if (!calls.length) return { status: "done", text: answer.text, steps: step };
-      for (const call of calls) await this.runCall(call, signal);
+      for (const [i, call] of calls.entries()) await this.runCall(call, signal, calls.length - i);
       if (signal.aborted) return { status: "cancelled", text: answer.text, steps: step };
     }
     return { status: "step-limit", text: "", steps: this.settings.maxSteps };
   }
 
   private async askModel(signal: AbortSignal) {
-    const ask = () => this.model.answer(this.journal.history, this.schemas(), signal, this.emit);
-    try {
-      return await ask();
-    } catch (err) {
-      if (!isTooLong(err)) throw err;
-      // The budget is larger than the model's real limit. Make room for real, once.
-      this.budget.limit = Math.min(this.budget.limit, Math.floor(this.budget.used(this.journal.history) * 0.7));
-      this.emit({ type: "warning", text: `The model can't take this much. Going on with at most ${this.budget.limit} tokens; lower contextTokens in your settings.` });
-      if (!this.clear(0)) throw err;
-      return await ask();
+    for (let attempt = 1; ; attempt++) {
+      try {
+        return await this.model.answer(this.journal.history, this.schemas(), signal, this.emit);
+      } catch (err) {
+        if (!isTooLong(err) || attempt > MAX_SHRINKS) throw err;
+        // The budget is larger than the model's real limit, which the API doesn't tell. Lower it and make room.
+        this.budget.limit = Math.floor(Math.min(this.budget.limit, this.budget.used(this.journal.history)) * 0.6);
+        this.emit({ type: "warning", text: `The model can't take this much. Going on with at most ${this.budget.limit} tokens; lower contextTokens in your settings.` });
+        if (!this.clear(0) || this.budget.used(this.journal.history) > this.budget.limit) await this.summarize(signal);
+      }
     }
   }
 
@@ -184,7 +199,7 @@ export class Engine {
   }
 
   /** Runs one tool call. Whatever happens, the call gets an answer: the API rejects a history with an open call. */
-  private async runCall(call: Item, signal: AbortSignal): Promise<void> {
+  private async runCall(call: Item, signal: AbortSignal, callsLeft: number): Promise<void> {
     const { name, call_id: id } = call;
     const answer = (output: string) => this.journal.add({ type: "function_call_output", call_id: id, output });
     if (signal.aborted) return answer("error: cancelled by the user before it ran");
@@ -205,21 +220,28 @@ export class Engine {
     };
     if (!tool) return finish(`error: there is no tool called ${name}`, true);
 
-    const context: ToolContext = { root: this.root, signal, callId: id, sandbox: this.sandbox, passEnv: this.settings.passEnv };
+    // Many calls in one step share the room that is left, so that the model can read all results before any of them is summarized.
+    const room = this.budget.room(this.journal.history) * 4;
+    const maxOutput = Math.max(MIN_OUTPUT, Math.min(MAX_OUTPUT, Math.floor(room / callsLeft)));
+    const context: ToolContext = {
+      root: this.root, outputs: this.outputs, signal, callId: id, sandbox: this.sandbox, passEnv: this.settings.passEnv, maxOutput, approved: false,
+    };
     try {
       checkArguments(tool, args as Record<string, unknown>);
-      const refused = await this.permissions.refuse(name, args, tool.access(args, context), signal);
+      const access = tool.access(args, context);
+      const refused = await this.permissions.refuse(name, args, access, signal);
       if (refused) {
         answer(`error: ${refused}`);
         this.emit({ type: "denied", id, name, why: refused });
         return;
       }
       if (signal.aborted) return finish("error: cancelled by the user before it ran", true);
+      context.approved = access.kind === "ask";
       this.journal.running(id);
       started = Date.now(); // without the time a person took to say yes
-      finish(limitOutput(await tool.execute(args, context), this.root, id), false);
+      finish(limitOutput(await tool.execute(args, context), context), false);
     } catch (err) {
-      finish(limitOutput(`error: ${(err as Error).message}`, this.root, id), true);
+      finish(limitOutput(`error: ${(err as Error).message}`, context), true);
     }
   }
 
@@ -243,23 +265,29 @@ export class Engine {
   private async summarize(signal: AbortSignal): Promise<void> {
     const old = [...this.journal.history];
     const before = this.budget.used(old);
-    // The request is the conversation itself plus one question, so nearly all of it comes from the cache.
-    const { text, usage, cutOff } = await this.model.answer(
-      [...old, { role: "user", content: SUMMARY_REQUEST }],
-      this.schemas(),
-      signal,
-      (event) => event.type === "retry" && this.emit(event),
-      false,
-    );
+    const ask = (items: Item[]) =>
+      this.model.answer([...items, { role: "user", content: SUMMARY_REQUEST }], this.schemas(), signal, (event) => event.type === "retry" && this.emit(event), false);
+    let answer;
+    try {
+      // The conversation itself plus one question, so nearly all of it comes from the cache.
+      answer = await ask(old);
+    } catch (err) {
+      if (!isTooLong(err)) throw err;
+      const part = newestPart(old, this.budget.limit * 0.7);
+      this.emit({ type: "warning", text: `Only the newest ${part.length} of ${old.length} items fit in the summary.` });
+      answer = await ask(part);
+    }
+    const { text, cutOff, usage } = answer;
     if (!text || cutOff) throw new Error(`The conversation is full and the model gave no usable summary${cutOff ? ` (${cutOff})` : ""}. Nothing was lost; start a new session.`);
     const { history, replaced } = withSummary(old, text, this.budget.limit);
     if (estimateTokens(history) >= estimateTokens(old)) throw new Error("The conversation is full and a summary doesn't make it shorter. Start a new session.");
     this.journal.rewrite(history, "summarized");
     this.budget.shrunk(old, history);
-    this.emit({ type: "summarized", items: replaced, before, after: this.budget.used(history), usage });
+    this.emit({ type: "summarized", items: replaced, before, after: this.budget.used(history), usage: usage ?? { input: before, cached: 0, output: estimateTokens(text) } });
   }
 
   async close(): Promise<void> {
+    this.journal.close();
     await Promise.allSettled([...this.servers.map((server) => server.close()), this.sandbox?.close()]);
   }
 }
@@ -268,6 +296,9 @@ export class Engine {
 function checkArguments(tool: Tool, args: Record<string, unknown>): void {
   if (!tool.strict) return;
   const { properties, required } = tool.parameters as { properties: Record<string, { type: string | string[] }>; required: string[] };
+  // An extra argument does nothing, but the person who approves the call would read it.
+  const unknown = Object.keys(args).find((name) => !properties[name]);
+  if (unknown) throw new Error(`${tool.name} has no argument called ${unknown}`);
   for (const name of required) {
     const types = [properties[name]!.type].flat();
     const value = args[name];

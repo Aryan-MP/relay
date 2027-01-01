@@ -81,6 +81,14 @@ export function withSummary(history: Item[], summary: string, budget: number): {
   };
 }
 
+/** The newest steps that fit, for a model that can't take the whole conversation any more. */
+export function newestPart(history: Item[], tokens: number): Item[] {
+  const start = history[0]?.role === "developer" ? 1 : 0;
+  let cut = Math.max(start, recentFrom(history, tokens));
+  while (!isSafeCut(history, cut)) cut++;
+  return [...history.slice(0, start), ...history.slice(cut)];
+}
+
 export const SUMMARY_REQUEST =
   "Stop here and write a handover for the next person, who can't see this conversation. Include: what the user wants, " +
   "what was decided and why, which files were read or changed and what matters in them, what failed, and the next step. " +
@@ -109,6 +117,11 @@ export class Budget {
   shrunk(before: Item[], after: Item[]): void {
     this.counted = Math.max(0, this.used(before) - (estimateTokens(before) - estimateTokens(after)));
     this.countedItems = after.length;
+  }
+
+  /** Tokens that can still be added without starting a summary. */
+  room(history: Item[]): number {
+    return this.limit * (SUMMARIZE_AT - 0.05) - this.used(history);
   }
 
   plan(history: Item[]): Plan {

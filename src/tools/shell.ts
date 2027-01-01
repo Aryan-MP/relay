@@ -1,4 +1,5 @@
 import { spawn, spawnSync, type ChildProcess } from "node:child_process";
+import { randomUUID } from "node:crypto";
 import { cleanEnv } from "../env.js";
 import type { Sandbox } from "../sandbox.js";
 import { ToolError, type Tool } from "./types.js";
@@ -8,25 +9,33 @@ const MAX_SECONDS = 600;
 const MAX_BYTES = 10 * 1024 * 1024; // against runaway output; what the model sees is limited later
 const GRACE_MS = 300;
 
-const running = new Set<ChildProcess>();
-process.on("exit", () => running.forEach(killTree));
+/** Commands that run now, and the mark that each one's programs carry in their environment. */
+const running = new Map<ChildProcess, string>();
+process.on("exit", () => running.forEach((mark, child) => killAll(child, mark)));
 
-/** All processes below this one, also those that moved to a group of their own. */
-function descendants(pid: number): number[] {
-  const table = spawnSync("ps", ["-axo", "pid=,ppid="], { encoding: "utf-8" }).stdout ?? "";
-  const children = new Map<number, number[]>();
-  for (const line of table.split("\n")) {
-    const [child, parent] = line.trim().split(/\s+/).map(Number);
-    if (child && parent) children.set(parent, [...(children.get(parent) ?? []), child]);
-  }
-  const all: number[] = [];
-  for (let next = children.get(pid) ?? []; next.length; next = next.flatMap((p) => children.get(p) ?? [])) all.push(...next);
-  return all;
-}
-
-function killTree(child: ChildProcess) {
+/**
+ * Stops a command and what it started. Three ways to find those programs,
+ * because each one misses some: the process group, the parents, and a mark in
+ * the environment, which a program keeps when it leaves both. On macOS a
+ * program can still get away, by hiding or by being part of macOS itself.
+ * It stays in the sandbox.
+ */
+function killAll(child: ChildProcess, mark: string) {
   if (child.pid === undefined) return;
-  for (const pid of [...(child.exitCode === null ? descendants(child.pid) : []), -child.pid]) {
+  const pids = new Set([-child.pid]);
+  const parents = new Map<number, number>();
+  const table = spawnSync("ps", ["axeww", "-o", "pid=,ppid=,command="], { encoding: "utf-8", maxBuffer: 64 * 1024 * 1024 }).stdout ?? "";
+  for (const line of table.split("\n")) {
+    const [, pid, ppid, rest] = /^\s*(\d+)\s+(\d+)\s(.*)$/.exec(line) ?? [];
+    if (!pid) continue;
+    parents.set(Number(pid), Number(ppid));
+    if (rest!.includes(mark)) pids.add(Number(pid));
+  }
+  for (const pid of parents.keys()) {
+    for (let up = parents.get(pid), i = 0; up && i < 100; up = parents.get(up), i++) if (up === child.pid || pids.has(up)) pids.add(pid);
+  }
+  for (const pid of pids) {
+    if (pid === process.pid) continue;
     try {
       process.kill(pid, "SIGKILL");
     } catch {
@@ -53,8 +62,10 @@ export async function runShell(command: string, options: ShellOptions): Promise<
   }
 
   return new Promise((resolve, reject) => {
-    const child = spawn(wrapped, { shell: true, cwd, env: cleanEnv(passEnv), detached: true, stdio: ["ignore", "pipe", "pipe"] });
-    running.add(child);
+    const mark = `RELAY_COMMAND=${randomUUID()}`;
+    const env = { ...cleanEnv(passEnv), RELAY_COMMAND: mark.split("=")[1] };
+    const child = spawn(wrapped, { shell: true, cwd, env, detached: true, stdio: ["ignore", "pipe", "pipe"] });
+    running.set(child, mark);
 
     const chunks: Buffer[] = [];
     let size = 0;
@@ -67,7 +78,7 @@ export async function runShell(command: string, options: ShellOptions): Promise<
       clearTimeout(timer);
       signal?.removeEventListener("abort", cancel);
       // What the command left running in the background ends with it.
-      killTree(child);
+      killAll(child, mark);
       running.delete(child);
       child.stdout.destroy();
       child.stderr.destroy();
@@ -79,7 +90,7 @@ export async function runShell(command: string, options: ShellOptions): Promise<
     const stop = (reason: string) => {
       if (stopped) return;
       stopped = reason;
-      killTree(child);
+      killAll(child, mark);
       // A program that got away can hold the output open. Don't wait for it.
       setTimeout(() => finish(stopped), GRACE_MS);
     };

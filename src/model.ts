@@ -5,7 +5,8 @@ import type { Event, Item, Usage } from "./types.js";
 export interface ModelAnswer {
   items: Item[];
   text: string;
-  usage: Usage;
+  /** Null if the provider doesn't count. */
+  usage: Usage | null;
   /** Set when the model was cut off, for example by its output limit. */
   cutOff?: string;
 }
@@ -18,8 +19,9 @@ interface ToolSchema {
 }
 
 const MAX_BREAKS = 2;
+const RETRY_MS = 500;
 
-/** The connection broke halfway through an answer. Nothing was kept, so the step can simply be done again. */
+/** No usable answer, for a reason that may pass. Nothing was kept, so the step can simply be done again. */
 class StreamBroke extends Error {}
 
 export class Model {
@@ -40,7 +42,7 @@ export class Model {
       } catch (err) {
         if (signal.aborted || !(err instanceof StreamBroke) || attempt > MAX_BREAKS) throw err;
         emit({ type: "retry", attempt, reason: err.message });
-        await new Promise((resolve) => setTimeout(resolve, 500 * 2 ** attempt));
+        await new Promise((resolve) => setTimeout(resolve, RETRY_MS * 2 ** attempt));
       }
     }
   }
@@ -67,31 +69,36 @@ export class Model {
     let text = "";
     try {
       for await (const event of stream) {
-        if (event.type === "response.output_text.delta") {
+        if (event.type === "response.output_text.delta" || event.type === "response.refusal.delta") {
           text += event.delta;
           emit({ type: "text", delta: event.delta });
         } else if (event.type === "response.output_item.done") {
           done.push(event.item);
         } else if (event.type === "response.completed" || event.type === "response.incomplete") {
           const { output, usage, incomplete_details } = event.response;
+          const items: Item[] = output.length ? output : done;
+          // Reasoning with nothing after it is rejected when it is sent back.
+          while (items.at(-1)?.type === "reasoning") items.pop();
           const answer: ModelAnswer = {
-            items: output.length ? output : done,
+            items,
             text,
-            usage: {
-              input: usage?.input_tokens ?? 0,
-              cached: usage?.input_tokens_details?.cached_tokens ?? 0,
-              output: usage?.output_tokens ?? 0,
-            },
+            usage: usage
+              ? { input: usage.input_tokens, cached: usage.input_tokens_details?.cached_tokens ?? 0, output: usage.output_tokens }
+              : null,
           };
-          return event.type === "response.completed" ? answer : { ...answer, cutOff: incomplete_details?.reason ?? "unknown reason" };
+          if (event.type === "response.incomplete") return { ...answer, cutOff: incomplete_details?.reason ?? "unknown reason" };
+          if (!items.length) throw new StreamBroke("the model gave an empty answer");
+          return answer;
         } else if (event.type === "response.failed") {
-          throw new Error(`The model failed: ${event.response.error?.message ?? "no reason given"}`);
+          const { code, message } = event.response.error ?? {};
+          const reason = `the model failed: ${message ?? "no reason given"}`;
+          throw code === "server_error" || code === "rate_limit_exceeded" ? new StreamBroke(reason) : new Error(reason);
         } else if (event.type === "error") {
           throw new StreamBroke(event.message);
         }
       }
     } catch (err) {
-      if (signal.aborted || err instanceof APIUserAbortError) throw err;
+      if (signal.aborted || err instanceof APIUserAbortError || err instanceof StreamBroke) throw err;
       // An error with a status is an answer from the API. One without is a broken connection.
       if (err instanceof APIConnectionError || (err instanceof Error && !(err instanceof APIError) && isNetworkError(err))) {
         throw new StreamBroke(err.message);

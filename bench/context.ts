@@ -5,6 +5,10 @@
 // tool calls. So every difference comes from Relay. The prompt cache is
 // simulated (test/fake-api.ts) and a token is four characters.
 //
+// With --look-back 4, every fourth step the model first needs a file that it
+// read a few files ago. If Relay has cleared or summarized it by then, the
+// model reads it again. That is the price of forgetting.
+//
 //   npm run bench                        this version
 //   npm run bench -- --v0 <folder>       a checkout of v0.1.0, next to it
 import { execFileSync } from "node:child_process";
@@ -15,8 +19,10 @@ import { pathToFileURL } from "node:url";
 import { parseArgs } from "node:util";
 import { FakeApi, say, use } from "../test/fake-api.js";
 
-const { values } = parseArgs({ options: { v0: { type: "string" }, one: { type: "string" } } });
+const { values } = parseArgs({ options: { v0: { type: "string" }, one: { type: "string" }, "look-back": { type: "string", default: "0" } } });
 const BUDGET = 32_000;
+const LOOK_BACK = Number(values["look-back"]);
+const FILES_AGO = 5;
 
 type Call = ["read" | "grep" | "edit" | "shell", string, number?];
 interface Scenario {
@@ -56,6 +62,9 @@ export interface Row {
   cached: number;
   requests: number;
   summaries: number;
+  cleared: number;
+  readAgain: number;
+  output: number;
   largest: number;
   failed: string;
 }
@@ -73,18 +82,33 @@ async function play(scenario: Scenario, version: "v1" | "v0", threshold: number)
   const isSummary = (r: any) => r.tool_choice === "none" || !r.tools;
   let summaries = 0;
   let todo: Call[] = [];
+  const readSoFar: string[] = [];
+  let steps = 0;
+  let readAgain = 0;
+  /** The start of a file as read_file shows it, which is in the request only as long as the output is. */
+  const isThere = (request: any, file: string) => {
+    const calls = new Map(request.input.filter((i: any) => i.type === "function_call" && i.name === "read_file").map((i: any) => [i.call_id, JSON.parse(i.arguments).path]));
+    return request.input.some((i: any) => i.type === "function_call_output" && calls.get(i.call_id) === file && i.output.startsWith("1\t"));
+  };
   const api = new FakeApi((request) => {
     if (isSummary(request)) {
       summaries++;
       return { items: say("What was done so far. ".repeat(60)) };
     }
+    const old = readSoFar.at(-FILES_AGO);
+    if (LOOK_BACK && ++steps % LOOK_BACK === 0 && old && !isThere(request, old)) {
+      readAgain++;
+      return { items: use(toTool(["read", old])) };
+    }
     const call = todo.shift();
+    if (call?.[0] === "read") readSoFar.push(call[1]);
     return { items: call ? use(toTool(call)) : say("Done, and this is what I changed. ".repeat(5)) };
   });
   const url = await api.start();
   let failed = "";
+  let cleared = 0;
   try {
-    const send = v0 ? await startV0(url, root, threshold) : await startV1(url, root, threshold);
+    const send = v0 ? await startV0(url, root, threshold) : await startV1(url, root, threshold, (n) => (cleared += n));
     for (const turn of scenario.turns) {
       todo = [...turn];
       await send.message("Please go on with the next part of the work.");
@@ -96,26 +120,32 @@ async function play(scenario: Scenario, version: "v1" | "v0", threshold: number)
   api.stop();
   process.chdir("/");
   rmSync(root, { recursive: true, force: true });
-  const sum = (pick: (u: { input: number; cached: number }) => number) => api.usage.reduce((total, u) => total + pick(u), 0);
+  const sum = (pick: (u: FakeApi["usage"][number]) => number) => api.usage.reduce((total, u) => total + pick(u), 0);
   return {
     tokens: sum((u) => u.input),
     cached: sum((u) => u.cached),
     requests: api.requests.length,
     summaries,
+    cleared,
+    readAgain,
+    output: sum((u) => u.output),
     largest: Math.max(0, ...api.usage.map((u) => u.input)),
     failed,
   };
 }
 
-async function startV1(url: string, root: string, contextTokens: number) {
+async function startV1(url: string, root: string, contextTokens: number, onCleared: (outputs: number) => void) {
   const { Engine } = await import("../src/engine.js");
+  const home = mkdtempSync(join(tmpdir(), "relay-bench-home-"));
   const engine = await Engine.start({
     root,
+    home,
+    on: (event) => event.type === "cleared" && onCleared(event.outputs),
     ask: async () => "yes",
     model: { baseURL: url, apiKey: "none", model: "fake" },
     settings: { contextTokens, maxSteps: 500, sandbox: { enabled: false, allowedDomains: [], allowRead: [], allowWrite: [] } },
   });
-  return { message: (text: string) => engine.send(text), close: () => engine.close() };
+  return { message: (text: string) => engine.send(text), close: () => engine.close().then(() => rmSync(home, { recursive: true })) };
 }
 
 async function startV0(url: string, root: string, threshold: number) {
@@ -139,7 +169,7 @@ if (values.one) {
 const here = new URL(import.meta.url).pathname;
 const run = (index: number, version: string, threshold: number): Row =>
   JSON.parse(
-    execFileSync(process.execPath, ["--import", import.meta.resolve("tsx"), here, "--one", `${index},${version},${threshold}`, ...(values.v0 ? ["--v0", resolve(values.v0)] : [])], {
+    execFileSync(process.execPath, ["--import", import.meta.resolve("tsx"), here, "--one", `${index},${version},${threshold}`, "--look-back", String(LOOK_BACK), ...(values.v0 ? ["--v0", resolve(values.v0)] : [])], {
       encoding: "utf-8",
       maxBuffer: 1e8,
     }),
@@ -150,20 +180,29 @@ const versions: [label: string, version: string, threshold: number][] = [
   [`1.0, budget ${BUDGET}`, "v1", BUDGET],
 ];
 
-// A cached token costs about a tenth of a new one at the large providers. The real factor differs by model.
+// At the large providers a cached token costs about a tenth of a new one, and
+// a written token about five times as much. The real factors differ by model.
 const CACHED_PRICE = 0.1;
-const cost = (r: Row) => r.tokens - r.cached + r.cached * CACHED_PRICE;
+const OUTPUT_PRICE = 5;
+const cost = (r: Row) => r.tokens - r.cached + r.cached * CACHED_PRICE + r.output * OUTPUT_PRICE;
 const n = (x: number) => Math.round(x).toLocaleString("en-US");
+
+const line = (name: string, rows: Row[]) => {
+  const sum = (pick: (r: Row) => number) => rows.reduce((total, r) => total + pick(r), 0);
+  const cells = [
+    sum((r) => r.requests), sum((r) => r.summaries), sum((r) => r.cleared), ...(LOOK_BACK ? [sum((r) => r.readAgain)] : []),
+    n(sum((r) => r.tokens)), `${Math.round((100 * sum((r) => r.cached)) / sum((r) => r.tokens))}%`, n(sum((r) => r.output)),
+    n(Math.max(...rows.map((r) => r.largest))), `**${n(sum(cost))}**`,
+  ];
+  return `| ${name} | ${cells.join(" | ")} |${rows.map((r) => r.failed && ` stopped: ${r.failed}`).join("")}`;
+};
+const columns = ["Session", "Requests", "Summaries", "Outputs cleared", ...(LOOK_BACK ? ["Files read again"] : []), "Tokens sent", "From the cache", "Tokens written", "Largest request", "Cost in new tokens"];
 
 for (const [label, version, threshold] of versions) {
   const rows = SCENARIOS.map((_, i) => run(i, version, threshold));
-  console.log(`\n### ${label}\n`);
-  console.log("| Session | Requests | Summaries | Tokens sent | From the cache | Cost in new tokens | Largest request |\n|---|---|---|---|---|---|---|");
-  rows.forEach((r, i) =>
-    console.log(`| ${SCENARIOS[i]!.name} | ${r.requests} | ${r.summaries} | ${n(r.tokens)} | ${r.tokens ? Math.round((100 * r.cached) / r.tokens) : 0}% | ${n(cost(r))} | ${n(r.largest)} |${r.failed ? ` stopped: ${r.failed}` : ""}`),
-  );
-  const without = rows.filter((_, i) => SCENARIOS[i]!.name !== "one huge log").reduce((sum, r) => sum + cost(r), 0);
-  const total = rows.reduce((a, r) => ({ tokens: a.tokens + r.tokens, cached: a.cached + r.cached, requests: a.requests + r.requests, summaries: a.summaries + r.summaries, cost: a.cost + cost(r) }), { tokens: 0, cached: 0, requests: 0, summaries: 0, cost: 0 });
-  console.log(`| **All** | ${total.requests} | ${total.summaries} | ${n(total.tokens)} | ${Math.round((100 * total.cached) / total.tokens)}% | **${n(total.cost)}** | ${n(Math.max(...rows.map((r) => r.largest)))} |`);
-  console.log(`\nWithout the huge log: ${n(without)}`);
+  console.log(`\n### ${label}${LOOK_BACK ? `, looking back every ${LOOK_BACK} steps` : ""}\n`);
+  console.log(`| ${columns.join(" | ")} |\n|${columns.map(() => "---").join("|")}|`);
+  rows.forEach((row, i) => console.log(line(SCENARIOS[i]!.name, [row])));
+  console.log(line("All", rows));
+  console.log(line("All, without the huge log", rows.filter((_, i) => SCENARIOS[i]!.name !== "one huge log")));
 }

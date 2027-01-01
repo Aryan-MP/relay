@@ -1,4 +1,6 @@
-import { appendFileSync, existsSync, mkdirSync, readFileSync, readdirSync, statSync, truncateSync, writeFileSync } from "node:fs";
+import { createHash } from "node:crypto";
+import { appendFileSync, existsSync, mkdirSync, readFileSync, readdirSync, rmSync, statSync, writeFileSync } from "node:fs";
+import { homedir } from "node:os";
 import { basename, join } from "node:path";
 import type { Item } from "./types.js";
 
@@ -14,14 +16,25 @@ const INTERRUPTED =
   "error: Relay stopped while this was running. It may or may not have taken effect. Check the current state before you do it again.";
 const NOT_STARTED = "error: Relay stopped before this ran. It had no effect.";
 
-/** The project's .relay folder, which git is told to leave alone. */
-export function relayDir(root: string, name: "sessions" | "outputs"): string {
-  const dir = join(root, ".relay", name);
+/**
+ * Where Relay keeps what belongs to a project: in your home folder, not in the
+ * project. A project that somebody sends you could bring its own "sessions".
+ */
+export function dataDir(root: string, name: "sessions" | "outputs", home = homedir()): string {
+  const id = `${basename(root).replace(/[^\w-]/g, "_").slice(0, 40)}-${createHash("sha256").update(root).digest("hex").slice(0, 12)}`;
+  const dir = join(home, ".relay", "projects", id, name);
   mkdirSync(dir, { recursive: true, mode: 0o700 });
-  const ignore = join(root, ".relay", ".gitignore");
-  if (!existsSync(ignore)) writeFileSync(ignore, "sessions/\noutputs/\n");
   return dir;
 }
+
+const isAlive = (pid: number): boolean => {
+  try {
+    process.kill(pid, 0);
+    return true;
+  } catch (err) {
+    return (err as NodeJS.ErrnoException).code === "EPERM";
+  }
+};
 
 /**
  * The conversation on disk: one JSON object per line, only ever added to.
@@ -29,27 +42,32 @@ export function relayDir(root: string, name: "sessions" | "outputs"): string {
  * being written, and a long session doesn't rewrite the whole file every time.
  */
 export class Journal {
+  private readonly started = new Set<string>();
+  /** The last write may have stopped halfway. */
+  private torn = false;
+
   private constructor(
     private readonly path: string,
     readonly history: Item[],
     readonly resumed: boolean,
-  ) {}
+  ) {
+    this.lock();
+  }
 
   get id(): string {
     return basename(this.path, ".jsonl");
   }
 
-  static create(root: string): Journal {
+  static create(dir: string): Journal {
     const now = new Date();
     const id = `${now.toISOString().replace(/[:.]/g, "-")}-${process.pid}`;
-    const journal = new Journal(join(relayDir(root, "sessions"), `${id}.jsonl`), [], false);
+    const journal = new Journal(join(dir, `${id}.jsonl`), [], false);
     journal.write({ type: "start", id, at: now.toISOString(), version: 1 });
     return journal;
   }
 
   /** The latest session that can be read, or null. */
-  static latest(root: string): Journal | null {
-    const dir = relayDir(root, "sessions");
+  static latest(dir: string): Journal | null {
     const files = readdirSync(dir)
       .filter((f) => f.endsWith(".jsonl"))
       .map((f) => join(dir, f))
@@ -62,51 +80,75 @@ export class Journal {
   }
 
   private static open(path: string): Journal | null {
-    const bytes = readFileSync(path);
+    const text = readFileSync(path, "utf-8");
     const history: Item[] = [];
-    const started = new Set<string>();
-    let good = 0;
-    while (good < bytes.length) {
-      const end = bytes.indexOf(10, good);
-      if (end < 0) break;
+    const started: string[] = [];
+    let valid = false;
+    for (const line of text.split("\n")) {
+      let entry: Entry;
       try {
-        const entry = JSON.parse(bytes.subarray(good, end).toString("utf-8")) as Entry;
-        if (good === 0 && entry.type !== "start") return null;
-        if (entry.type === "items") history.push(...entry.items);
-        if (entry.type === "running") started.add(entry.call_id);
-        if (entry.type === "rewrite") history.splice(0, history.length, ...entry.history);
+        entry = JSON.parse(line);
       } catch {
-        break;
+        // A write that stopped halfway. What it held was never part of the conversation.
+        continue;
       }
-      good = end + 1;
+      if (entry?.type === "start") valid = true;
+      if (entry?.type === "items") history.push(...entry.items);
+      if (entry?.type === "running") started.push(entry.call_id);
+      if (entry?.type === "rewrite") history.splice(0, history.length, ...entry.history);
     }
-    if (good === 0) return null;
-    // Cut off a half-written last line, or the next entry would be glued to it.
-    if (good < bytes.length) truncateSync(path, good);
-
+    if (!valid) return null;
     const journal = new Journal(path, history, true);
-    const answered = new Set(history.filter((i) => i.type === "function_call_output").map((i) => i.call_id));
-    const open = history.filter((i) => i.type === "function_call" && !answered.has(i.call_id));
-    // The API rejects a call without a result, and the model must know what it can't rely on.
-    if (open.length) {
-      journal.add(
-        ...open.map((call) => ({
-          type: "function_call_output",
-          call_id: call.call_id,
-          output: started.has(call.call_id) ? INTERRUPTED : NOT_STARTED,
-        })),
-      );
-    }
+    journal.torn = !text.endsWith("\n");
+    for (const id of started) journal.started.add(id);
+    journal.settle();
     return journal;
   }
 
+  /** Two Relays in one session would answer the same call twice. */
+  private lock(): void {
+    const path = `${this.path}.lock`;
+    for (let attempt = 0; attempt < 2; attempt++) {
+      try {
+        writeFileSync(path, String(process.pid), { flag: "wx", mode: 0o600 });
+        return;
+      } catch (err) {
+        if ((err as NodeJS.ErrnoException).code !== "EEXIST") throw err;
+        const owner = Number(readFileSync(path, "utf-8"));
+        if (owner && isAlive(owner)) throw new Error(`This session is still open in another Relay (process ${owner}).`);
+        rmSync(path, { force: true }); // left behind by a crash
+      }
+    }
+    throw new Error("Could not lock the session.");
+  }
+
+  /**
+   * Answers every call that has no result, which is what a crash or a full
+   * disk leaves behind. The API rejects a history with an open call, and the
+   * model must know what it can't rely on.
+   */
+  settle(): void {
+    const answered = new Set(this.history.filter((i) => i.type === "function_call_output").map((i) => i.call_id));
+    const open = this.history.filter((i) => i.type === "function_call" && !answered.has(i.call_id));
+    if (!open.length) return;
+    this.add(
+      ...open.map((call) => ({
+        type: "function_call_output",
+        call_id: call.call_id,
+        output: this.started.has(call.call_id) ? INTERRUPTED : NOT_STARTED,
+      })),
+    );
+  }
+
   add(...items: Item[]): void {
+    if (!items.length) return;
     this.write({ type: "items", items });
     this.history.push(...items);
   }
 
   running(callId: string): void {
     this.write({ type: "running", call_id: callId });
+    this.started.add(callId);
   }
 
   rewrite(history: Item[], reason: "cleared" | "summarized"): void {
@@ -115,6 +157,13 @@ export class Journal {
   }
 
   private write(entry: Entry): void {
-    appendFileSync(this.path, JSON.stringify(entry) + "\n", { mode: 0o600 });
+    const line = `${this.torn ? "\n" : ""}${JSON.stringify(entry)}\n`;
+    this.torn = true;
+    appendFileSync(this.path, line, { mode: 0o600 });
+    this.torn = false;
+  }
+
+  close(): void {
+    if (existsSync(this.path)) rmSync(`${this.path}.lock`, { force: true });
   }
 }

@@ -1,13 +1,13 @@
 // Runs in its own thread. A regular expression from a model can take forever
 // ("catastrophic backtracking"), and only a thread can be stopped halfway.
-import { globSync, readFileSync, statSync } from "node:fs";
-import { join } from "node:path";
+import { closeSync, constants, globSync, readFileSync } from "node:fs";
 import { parentPort, workerData } from "node:worker_threads";
+import { isPrivate, openInside } from "./inside.js";
 
 const SKIP = new Set(["node_modules", ".git"]);
 const MAX_MATCHES = 50;
 const MAX_LINE = 300;
-const MAX_FILE = 5 * 1024 * 1024;
+const MAX_FILE = 50 * 1024 * 1024;
 
 const { root, glob, files, pattern } = workerData;
 
@@ -20,15 +20,23 @@ function find() {
 function grep() {
   const regex = new RegExp(pattern);
   const found = [];
+  const skipped = [];
   for (const file of files) {
     let text;
     try {
-      const path = join(root, file);
-      const info = statSync(path);
-      if (!info.isFile() || info.size > MAX_FILE) continue;
-      text = readFileSync(path, "utf-8");
+      const { fd, real, size } = openInside(root, file, constants.O_RDONLY);
+      try {
+        if (isPrivate(real)) continue;
+        if (size > MAX_FILE) {
+          skipped.push(file);
+          continue;
+        }
+        text = readFileSync(fd, "utf-8");
+      } finally {
+        closeSync(fd);
+      }
     } catch {
-      continue;
+      continue; // a folder, or a file that is gone by now
     }
     if (text.slice(0, 8000).includes("\0")) continue;
     for (const [i, line] of text.split("\n").entries()) {
@@ -37,6 +45,7 @@ function grep() {
       found.push(`${file}:${i + 1}: ${line.trim().slice(0, MAX_LINE)}`);
     }
   }
+  if (skipped.length) found.push(`[not searched, too large: ${skipped.slice(0, 5).join(", ")}]`);
   return found;
 }
 

@@ -38,7 +38,9 @@ export function problemWith(input: Item[]): string | null {
 
 export class FakeApi {
   requests: Item[] = [];
-  usage: { input: number; cached: number }[] = [];
+  usage: { input: number; cached: number; output: number }[] = [];
+  /** Some providers send no usage at all. */
+  countTokens = true;
   private server: Server;
   private seen: string[][] = [];
 
@@ -86,13 +88,13 @@ export class FakeApi {
     const input = tokens([request.tools ?? [], ...request.input]);
     const cached = Math.min(input, this.cached(request));
     const output = tokens(items);
-    if ("items" in reply) this.usage.push({ input, cached });
+    if ("items" in reply) this.usage.push({ input, cached, output });
     const cutOff = "items" in reply ? reply.cutOff : undefined;
     const response = {
       id: "resp", object: "response", model: "fake", output: items, status: cutOff ? "incomplete" : "completed",
       incomplete_details: cutOff ? { reason: cutOff } : null,
       output_text: textOf(items),
-      usage: { input_tokens: input, input_tokens_details: { cached_tokens: cached }, output_tokens: output, total_tokens: input + output },
+      usage: this.countTokens ? { input_tokens: input, input_tokens_details: { cached_tokens: cached }, output_tokens: output, total_tokens: input + output } : undefined,
     };
     if (!request.stream) {
       res.writeHead(200, { "content-type": "application/json" });

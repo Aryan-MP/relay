@@ -5,8 +5,7 @@ import type { Usage } from "./types.js";
 /** One task without a person at the keyboard. The answer goes to stdout, the progress to stderr. */
 export async function runOnce(task: string, options: EngineOptions, json: boolean): Promise<number> {
   const stop = new AbortController();
-  process.once("SIGINT", () => stop.abort());
-  process.once("SIGTERM", () => stop.abort());
+  for (const name of ["SIGINT", "SIGTERM", "SIGHUP"] as const) process.once(name, () => stop.abort());
 
   const usage: Usage = { input: 0, cached: 0, output: 0 };
   const engine = await Engine.start({

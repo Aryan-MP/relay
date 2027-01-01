@@ -3,10 +3,16 @@ import type { Sandbox } from "../sandbox.js";
 export interface ToolContext {
   /** The project folder, with links resolved. */
   root: string;
+  /** Where long outputs go. Tools reach it as "output:<name>". */
+  outputs: string;
   signal: AbortSignal;
   callId: string;
   sandbox: Sandbox | null;
   passEnv: string[];
+  /** The most characters this call may add to the conversation. */
+  maxOutput: number;
+  /** True if a person has seen and allowed exactly this call. */
+  approved: boolean;
 }
 
 /** How much a call can do. "free" runs without a question. */

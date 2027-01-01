@@ -8,14 +8,14 @@ import type { Event, Usage } from "./types.js";
 
 interface Line {
   id: number;
-  kind: "you" | "relay" | "note" | "error";
+  kind: "you" | "relay" | "note" | "ask" | "error";
   text: string;
 }
 
-const COLORS = { you: "cyan", relay: "green", note: "gray", error: "red" } as const;
+const COLORS = { you: "cyan", relay: "green", note: "gray", ask: "yellow", error: "red" } as const;
 
 function LineView({ kind, text }: Omit<Line, "id">) {
-  if (kind === "note" || kind === "error") return <Text color={COLORS[kind]}>  {text}</Text>;
+  if (kind === "note" || kind === "ask" || kind === "error") return <Text color={COLORS[kind]}>  {text}</Text>;
   return (
     <Box marginTop={1}>
       <Text color={COLORS[kind]} bold>{kind}› </Text>
@@ -70,6 +70,8 @@ function App({ options }: { options: EngineOptions }) {
       };
       const no = () => answer("no");
       signal.addEventListener("abort", no);
+      // In the log above, where the terminal can scroll, so that nothing of it is ever cut off.
+      add("ask", callDetails(question.tool, question.args));
       setPending({ question, answer });
     });
 
@@ -87,6 +89,12 @@ function App({ options }: { options: EngineOptions }) {
         setTimeout(exit, 50);
       },
     );
+  }, []);
+
+  useEffect(() => {
+    // A closed terminal window must not leave a command running.
+    const stop = () => void quit();
+    for (const name of ["SIGTERM", "SIGHUP"] as const) process.once(name, stop);
   }, []);
 
   async function quit() {
@@ -133,7 +141,7 @@ function App({ options }: { options: EngineOptions }) {
       {pending && (
         <Box borderStyle="round" borderColor="yellow" paddingX={1} marginTop={1} flexDirection="column">
           <Text color="yellow" bold>{pending.question.tool}: {pending.question.why}</Text>
-          <Text>{callDetails(pending.question.tool, pending.question.args)}</Text>
+          <Text>All of it is shown above. Allow it?</Text>
           <Text color="gray">y yes   n no{pending.question.canAlways ? "   a always in this session" : ""}</Text>
         </Box>
       )}

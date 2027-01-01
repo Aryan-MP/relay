@@ -35,7 +35,12 @@ async function main(): Promise<number> {
 
   // Your own key file, in your own home folder. A .env in the project is the project's, so it isn't read.
   const keys = `${process.env.HOME}/.relay/env`;
+  const fromEnv = process.env.RELAY_API_KEY || process.env.OPENAI_API_KEY;
   if (existsSync(keys)) process.loadEnvFile(keys);
+
+  if (fromEnv && process.platform === "darwin") {
+    console.error(`relay: your API key is in the environment. On macOS, any program can read that, also from inside the sandbox. Put it in ${keys} instead.`);
+  }
 
   const options = {
     resume: values.resume,

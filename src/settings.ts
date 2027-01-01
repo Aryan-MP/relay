@@ -1,7 +1,8 @@
-import { existsSync, readFileSync } from "node:fs";
+import { closeSync, constants, existsSync, lstatSync, readFileSync } from "node:fs";
 import { homedir } from "node:os";
 import { join } from "node:path";
 import { z } from "zod";
+import { isPrivate, openInside } from "./tools/inside.js";
 
 const count = z.number().int().positive();
 
@@ -44,11 +45,11 @@ export type Settings = z.infer<typeof UserSettings>;
 // A project can come from anyone. Its settings may make Relay do less, never more.
 const ProjectSettings = z.strictObject({ contextTokens: count.min(4_000).optional(), maxSteps: count.optional() });
 
-function parse<T extends z.ZodType>(path: string, schema: T): z.output<T> {
+function parse<T extends z.ZodType>(path: string, text: string | null, schema: T): z.output<T> {
   let json: unknown = {};
-  if (existsSync(path)) {
+  if (text !== null) {
     try {
-      json = JSON.parse(readFileSync(path, "utf-8"));
+      json = JSON.parse(text);
     } catch (err) {
       throw new Error(`${path} is not valid JSON: ${(err as Error).message}`);
     }
@@ -60,27 +61,35 @@ function parse<T extends z.ZodType>(path: string, schema: T): z.output<T> {
 
 export function loadSettings(root: string, home = homedir()): { settings: Settings; warnings: string[] } {
   // A mistake in your own file stops Relay. Going on without it could drop a limit you set.
-  const settings = parse(join(home, ".relay", "settings.json"), UserSettings);
+  const own = join(home, ".relay", "settings.json");
+  const settings = parse(own, existsSync(own) ? readFileSync(own, "utf-8") : null, UserSettings);
   const warnings: string[] = [];
-  if (root !== home) {
-    try {
-      const project = parse(join(root, ".relay", "settings.json"), ProjectSettings);
-      settings.contextTokens = Math.min(settings.contextTokens, project.contextTokens ?? Infinity);
-      settings.maxSteps = Math.min(settings.maxSteps, project.maxSteps ?? Infinity);
-    } catch (err) {
-      warnings.push(`Project settings ignored. A project can only lower contextTokens and maxSteps. ${(err as Error).message}`);
-    }
+  try {
+    const project = parse("The project's settings", projectFile(root, ".relay/settings.json"), ProjectSettings);
+    settings.contextTokens = Math.min(settings.contextTokens, project.contextTokens ?? Infinity);
+    settings.maxSteps = Math.min(settings.maxSteps, project.maxSteps ?? Infinity);
+  } catch (err) {
+    warnings.push(`Project settings ignored. A project can only lower contextTokens and maxSteps. ${(err as Error).message}`);
   }
   return { settings, warnings };
+}
+
+/** A file that Relay reads by itself, at the start. So it can't be a link to something else, such as your key. */
+function projectFile(root: string, path: string): string | null {
+  if (!lstatSync(join(root, path), { throwIfNoEntry: false })) return null;
+  const { fd, real } = openInside(root, path, constants.O_RDONLY);
+  try {
+    if (isPrivate(real)) throw new Error(`${path} leads to a file that may hold secrets`);
+    return readFileSync(fd, "utf-8");
+  } finally {
+    closeSync(fd);
+  }
 }
 
 const MAX_INSTRUCTIONS = 20_000;
 
 /** AGENTS.md is where coding agents look for a project's instructions. */
-export function projectInstructions(root: string): string {
-  const path = join(root, "AGENTS.md");
-  return existsSync(path) ? readFileSync(path, "utf-8").slice(0, MAX_INSTRUCTIONS) : "";
-}
+export const projectInstructions = (root: string): string => (projectFile(root, "AGENTS.md") ?? "").slice(0, MAX_INSTRUCTIONS);
 
 export interface ModelConfig {
   baseURL: string | undefined;

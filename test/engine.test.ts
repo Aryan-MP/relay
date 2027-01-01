@@ -2,6 +2,7 @@ import { test } from "node:test";
 import assert from "node:assert/strict";
 import { existsSync, readFileSync, writeFileSync } from "node:fs";
 import { join } from "node:path";
+import { dataDir } from "../src/journal.js";
 import { problemWith, say, use } from "./fake-api.js";
 import { project, start } from "./helpers.js";
 
@@ -40,6 +41,8 @@ test("one huge output can't fill the context", async () => {
   const root = project({ "big.txt": "word ".repeat(4_000_000) });
   const { engine, outputs } = await start(root, [{ items: use(read("big.txt"), ["grep_files", { pattern: "word", glob: "*" }]) }, { items: say("ok") }]);
   await engine.send("read it");
+  assert.match(outputs()[0]!, /line cut, 20000000 characters/);
+  assert.match(outputs()[1]!, /^big\.txt:1: word/);
   for (const output of outputs()) assert.ok(output.length <= 31_000, `${output.length} characters`);
 });
 
@@ -102,7 +105,7 @@ test("old outputs are cleared in one go, and rarely", async () => {
 test("when clearing isn't enough, the conversation is summarized and goes on", async () => {
   const root = project();
   let n = 0;
-  const { engine, api, events } = await start(
+  const { engine, api, events, home } = await start(
     root,
     (request) => {
       if (request.tool_choice === "none") return { items: say("SUMMARY: the code is 4711") };
@@ -116,7 +119,7 @@ test("when clearing isn't enough, the conversation is summarized and goes on", a
   for (const s of summaries) assert.ok(s.usage.cached / s.usage.input > 0.5, "the summary request uses the cache");
   assert.match(JSON.stringify(api.requests.at(-1)!.input), /the code is 4711/);
   assert.match(JSON.stringify(api.requests.at(-1)!.input), /question 0/, "the user's words stay");
-  const file = readFileSync(join(root, ".relay/sessions", `${engine.session.id}.jsonl`), "utf-8");
+  const file = readFileSync(join(dataDir(root, "sessions", home), `${engine.session.id}.jsonl`), "utf-8");
   assert.ok(file.length > JSON.stringify(engine.history).length, "the original is still on disk");
 });
 
@@ -125,7 +128,7 @@ test("when the model's real limit is lower than the budget, Relay makes room and
   const limit = 12_000;
   const { engine, events } = await start(root, (request, i) => {
     if (JSON.stringify(request.input).length / 4 > limit) return { status: 400, code: "context_length_exceeded", message: "too long" };
-    return { items: i < 6 ? use(read("a.txt")) : say("done") };
+    return { items: request.tool_choice === "none" ? say("SUMMARY") : i < 6 ? use(read("a.txt")) : say("done") };
   });
   assert.equal((await engine.send("go")).status, "done");
   assert.match(events.find((e) => e.type === "warning" && /can't take/.test(e.text)).text, /lower contextTokens/);
@@ -136,4 +139,44 @@ test("project instructions come from AGENTS.md", async () => {
   writeFileSync(join(root, "AGENTS.md"), "Use tabs.");
   const { engine } = await start(root, []);
   assert.match(engine.history[0]!.content, /Use tabs\./);
+});
+
+test("an empty answer is tried again, and a refusal is shown", async () => {
+  const lonely = [{ type: "reasoning", id: "rs_x", summary: [] }];
+  const { engine, api } = await start(project(), [{ items: lonely }, { items: say("here") }, { items: lonely }, { items: lonely }, { items: lonely }, { items: say("back") }]);
+  assert.equal((await engine.send("a")).text, "here");
+  await assert.rejects(engine.send("b"), /empty answer/);
+  assert.equal((await engine.send("c")).text, "back", "the session still works");
+  assert.equal(api.requests.length, 6);
+});
+
+test("a long chat with a model that takes less than the budget goes on", async () => {
+  const limit = 9_000;
+  const { engine } = await start(project(), (request) => {
+    if (JSON.stringify(request.input).length / 4 > limit) return { status: 400, code: "context_length_exceeded", message: "too long" };
+    return { items: say(request.tool_choice === "none" ? "SUMMARY" : "words ".repeat(900)) };
+  });
+  for (let i = 0; i < 20; i++) assert.equal((await engine.send(`question ${i}`)).status, "done");
+});
+
+test("many large results in one step share the room that is left", async () => {
+  const root = project({ "a.txt": "zzzzzzz\n".repeat(5_000) });
+  const { engine, api } = await start(root, [{ items: use(...Array.from({ length: 8 }, () => read("a.txt"))) }, { items: say("ok") }], { settings: { contextTokens: 16_000 } });
+  assert.equal((await engine.send("go")).status, "done");
+  assert.ok(api.usage.at(-1)!.input < 16_000, `${api.usage.at(-1)!.input}`);
+});
+
+test("the budget also holds when the provider doesn't count tokens", async () => {
+  const root = project({ "a.txt": "yyyyyyy\n".repeat(1_000) });
+  const { engine, api, events } = await start(root, (_r, i) => ({ items: i < 30 ? use(read("a.txt")) : say("done") }), { settings: { contextTokens: 20_000 } });
+  api.countTokens = false;
+  await engine.send("go");
+  assert.ok(events.some((e) => e.type === "cleared"));
+  assert.ok(Math.max(...api.usage.map((u) => u.input)) < 20_000);
+});
+
+test("doesn't start in the home folder", async () => {
+  const home = project({ "work/a.txt": "" });
+  await assert.rejects(start(home, [], { home }), /in a project folder/);
+  await start(join(home, "work"), [], { home });
 });

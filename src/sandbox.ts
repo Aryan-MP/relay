@@ -1,11 +1,12 @@
+import { spawnSync } from "node:child_process";
 import { mkdirSync, mkdtempSync, realpathSync, rmSync } from "node:fs";
 import { homedir, tmpdir } from "node:os";
 import { join } from "node:path";
 import { fileURLToPath } from "node:url";
 import { SandboxManager } from "@anthropic-ai/sandbox-runtime";
-import { realPath, toolFolders } from "./env.js";
+import { cleanEnv, realPath, toolFolders } from "./env.js";
 import type { Settings } from "./settings.js";
-import { PRIVATE_GLOBS } from "./tools/jail.js";
+import { PRIVATE_GLOBS, RUNS_ELSEWHERE } from "./tools/jail.js";
 
 /** Turns a command into one that the operating system keeps inside the project. */
 export interface Sandbox {
@@ -22,7 +23,8 @@ const quote = (s: string) => `'${s.replaceAll("'", `'\\''`)}'`;
 
 /**
  * Inside the sandbox a command can:
- * - write to the project (not to .relay, git's hooks and config, or editor settings) and to its own temporary folder;
+ * - write to the project and to its own temporary folder, but not to .git, .relay or anything that
+ *   another program runs by itself later, such as editor tasks;
  * - read the system, the project (not .env and key files) and installed tools, but not the rest of the home folder;
  * - reach only the domains in your settings, so by default no network at all.
  */
@@ -46,8 +48,12 @@ export async function startSandbox(root: string, settings: Settings["sandbox"]):
         denyRead: [realpathSync(homedir())],
         allowRead: [root, temp, HELPERS, ...toolFolders(path), ...settings.allowRead],
         allowWrite: [root, temp, ...settings.allowWrite],
-        // The library protects git's hooks and config too, but only in the folder Relay was started from.
-        denyWrite: [".relay", ".git/hooks", ".git/config"].map((path) => join(root, path)),
+        denyWrite: [
+          // All of .git: a hook, a config or one small pointer file is enough to run code at your next "git status".
+          ...[".relay", ".git", ...RUNS_ELSEWHERE].map((path) => join(root, path)),
+          // The same names deeper down. Only macOS can forbid a name that doesn't exist yet.
+          ...(process.platform === "darwin" ? [".git", ...RUNS_ELSEWHERE].flatMap((name) => [join(root, "**", name), join(root, "**", name, "**")]) : []),
+        ],
       },
       // Not in denyRead: allowing the project would open them again.
       credentials: { files: PRIVATE_GLOBS.map((glob) => ({ path: join(root, glob), mode: "deny" as const })) },
@@ -59,7 +65,7 @@ export async function startSandbox(root: string, settings: Settings["sandbox"]):
 
   // Tools write caches and settings to the home folder. They get an empty one of their own.
   const setup = `export HOME=${quote(home)} TMPDIR=${quote(temp)} PATH=${quote(path.join(":"))}\n`;
-  return {
+  const sandbox: Sandbox = {
     wrap: (command) => SandboxManager.wrapWithSandbox(setup + command),
     done: () => SandboxManager.cleanupAfterCommand(),
     async close() {
@@ -68,4 +74,11 @@ export async function startSandbox(root: string, settings: Settings["sandbox"]):
       clean();
     },
   };
+
+  // Everything can be installed and still not work, for example when the system forbids user namespaces.
+  const test = spawnSync(await sandbox.wrap("echo works"), { shell: true, cwd: root, env: cleanEnv(), encoding: "utf-8", timeout: 10_000 });
+  sandbox.done();
+  if (test.stdout?.trim() === "works") return sandbox;
+  await sandbox.close();
+  return { unavailable: `it doesn't work on this machine: ${(test.stderr || String(test.error ?? "no reason given")).trim().slice(0, 300)}` };
 }

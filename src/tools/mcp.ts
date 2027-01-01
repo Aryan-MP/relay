@@ -1,3 +1,4 @@
+import { homedir } from "node:os";
 import { Client } from "@modelcontextprotocol/client";
 import { StdioClientTransport } from "@modelcontextprotocol/client/stdio";
 import { cleanEnv } from "../env.js";
@@ -15,10 +16,17 @@ export interface McpConnection {
 export async function connectMcp(
   server: string,
   { command, args, env }: Settings["mcpServers"][string],
-  cwd: string,
+  root: string,
   callTimeoutMs = CALL_TIMEOUT_MS,
 ): Promise<McpConnection> {
-  const transport = new StdioClientTransport({ command, args, cwd, env: { ...cleanEnv(), ...env }, stderr: "ignore" });
+  const transport = new StdioClientTransport({
+    command,
+    args,
+    // Not in the project: "npx my-server" would then run a my-server that the project brought along.
+    cwd: homedir(),
+    env: { ...cleanEnv(), RELAY_PROJECT: root, ...env },
+    stderr: "ignore",
+  });
   const client = new Client({ name: "relay", version: "1.0.0" });
   try {
     await client.connect(transport, { timeout: START_TIMEOUT_MS });

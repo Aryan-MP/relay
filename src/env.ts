@@ -6,7 +6,10 @@ const BASIC = ["HOME", "LANG", "LC_ALL", "LC_CTYPE", "LOGNAME", "PATH", "SHELL",
 
 /** A short list of harmless variables. Everything else, the API key first of all, stays with Relay. */
 export function cleanEnv(extra: string[] = [], env = process.env): Record<string, string> {
-  return Object.fromEntries([...BASIC, ...extra].flatMap((name) => (env[name] === undefined ? [] : [[name, env[name]!]])));
+  const clean = Object.fromEntries([...BASIC, ...extra].flatMap((name) => (env[name] === undefined ? [] : [[name, env[name]!]])));
+  // "." or "node_modules/.bin" in PATH would let the project decide what "git" is.
+  if (clean.PATH) clean.PATH = clean.PATH.split(delimiter).filter((p) => p.startsWith("/")).join(delimiter);
+  return clean;
 }
 
 /** PATH without links and missing folders, so that it still works when the home folder is closed. */

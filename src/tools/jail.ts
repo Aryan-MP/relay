@@ -1,53 +1,18 @@
-import { lstatSync, realpathSync } from "node:fs";
-import { basename, dirname, join, relative, resolve, sep } from "node:path";
-import { ToolError } from "./types.js";
+import { relative, sep } from "node:path";
+import { plainName } from "./inside.js";
 
-// Follows links for the part of the path that exists, and keeps the rest as
-// is, so a file that is about to be created can be checked too. A link to a
-// missing target throws: writing through it would create the target.
-function realPathOf(path: string): string {
-  if (lstatSync(path, { throwIfNoEntry: false })) return realpathSync(path);
-  const parent = dirname(path);
-  return parent === path ? path : join(realPathOf(parent), basename(path));
-}
-
-export function isInJail(root: string, path: string): boolean {
-  try {
-    const real = realPathOf(resolve(root, path));
-    return real === root || real.startsWith(root + sep);
-  } catch {
-    return false;
-  }
-}
-
-/** The real path inside the project, or an error for anything that leaves it: "..", another absolute path, a link. */
-export function resolveInJail(root: string, path: string): string {
-  if (!isInJail(root, path)) throw new ToolError(`${path} is outside the project`);
-  return realPathOf(resolve(root, path));
-}
-
-/** Files that usually hold secrets. Commands can't read them; read_file asks first; search skips them. */
+/** The same files as isPrivate, for the sandbox. */
 export const PRIVATE_GLOBS = ["**/.env", "**/.env.*", "**/*.pem", "**/*.key", "**/id_rsa", "**/id_ed25519", "**/.npmrc", "**/.netrc"];
 
-export function isPrivate(path: string): boolean {
-  const name = basename(path).toLowerCase();
-  if (/^\.env\.(example|sample|template)$/.test(name)) return false;
-  return /^(\.env(\..*)?|.*\.(pem|key)|id_rsa|id_ed25519|\.npmrc|\.netrc)$/.test(name);
-}
+/** What other programs run or trust by themselves, later and outside the sandbox. */
+export const RUNS_ELSEWHERE = [
+  ".vscode", ".idea", ".claude", ".cursor", ".husky", ".devcontainer",
+  ".envrc", ".mcp.json", ".gitmodules", ".gitconfig", ".bashrc", ".zshrc", ".profile",
+];
 
-const first = (root: string, real: string) => relative(root, real).split(sep).map((part) => part.toLowerCase());
+const names = (root: string, real: string) => relative(root, real).split(sep).map(plainName);
 
 /** Relay's own settings and git's insides: no tool may write there, with or without permission. */
-export function isProtected(root: string, real: string): boolean {
-  const parts = first(root, real);
-  return parts[0] === ".relay" || parts.includes(".git");
-}
+export const isProtected = (root: string, real: string): boolean => names(root, real).some((name) => name === ".relay" || name === ".git");
 
-/** Files that other programs run or trust by themselves, outside the sandbox. */
-export function runsElsewhere(root: string, real: string): boolean {
-  const parts = first(root, real);
-  return (
-    parts.some((p) => [".vscode", ".idea", ".claude", ".cursor", ".husky", ".devcontainer"].includes(p)) ||
-    [".envrc", ".mcp.json", ".gitmodules", ".gitconfig", ".bashrc", ".zshrc", ".profile"].includes(parts.at(-1)!)
-  );
-}
+export const runsElsewhere = (root: string, real: string): boolean => names(root, real).some((name) => RUNS_ELSEWHERE.includes(name));

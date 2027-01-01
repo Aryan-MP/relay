@@ -1,5 +1,6 @@
 import { Worker } from "node:worker_threads";
-import { isInJail, isPrivate } from "./jail.js";
+import { isPrivate, resolveInside } from "./inside.js";
+import { place } from "./limit.js";
 import { ToolError, type Tool, type ToolContext } from "./types.js";
 
 const TIMEOUT_MS = 10_000;
@@ -25,12 +26,18 @@ function work(data: object, signal: AbortSignal, timeoutMs = TIMEOUT_MS): Promis
 }
 
 // A pattern isn't a plain path: an absolute path can hide in braces, and links
-// only show up in the matches. So every match goes through the jail.
-async function filesMatching(glob: string, { root, signal }: ToolContext): Promise<string[]> {
-  return (await work({ root, glob }, signal)).filter(
-    // Old conversations would only confuse the model.
-    (path) => !path.startsWith(".relay/sessions") && isInJail(root, path),
-  );
+// only show up in the matches. So every match is followed to where it really is.
+async function filesMatching(glob: string, context: ToolContext, skipPrivate: boolean) {
+  const at = place(glob, context);
+  const files = (await work({ root: at.base, glob: at.path }, context.signal)).filter((path) => {
+    try {
+      const real = resolveInside(at.base, path);
+      return !skipPrivate || (!isPrivate(path) && !isPrivate(real));
+    } catch {
+      return false;
+    }
+  });
+  return { base: at.base, files };
 }
 
 export const globTool: Tool = {
@@ -45,7 +52,7 @@ export const globTool: Tool = {
   strict: true,
   access: () => ({ kind: "free" }),
   async execute({ pattern }, context) {
-    return (await filesMatching(pattern, context)).join("\n") || "(no matches)";
+    return (await filesMatching(pattern, context, false)).files.join("\n") || "(no matches)";
   },
 };
 
@@ -64,7 +71,7 @@ export const grepTool: Tool = {
   strict: true,
   access: () => ({ kind: "free" }),
   async execute({ pattern, glob }, context) {
-    const files = (await filesMatching(glob, context)).filter((path) => !isPrivate(path));
-    return (await work({ root: context.root, files, pattern }, context.signal)).join("\n") || `(no matches in ${files.length} files)`;
+    const { base, files } = await filesMatching(glob, context, true);
+    return (await work({ root: base, files, pattern }, context.signal)).join("\n") || `(no matches in ${files.length} files)`;
   },
 };
