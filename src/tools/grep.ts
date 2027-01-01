@@ -1,5 +1,6 @@
-import { readFileSync, globSync } from "node:fs";
+import { readFileSync } from "node:fs";
 import type { ToolDef } from "./types.js";
+import { globInJail } from "./glob.js";
 
 const MAX_MATCHES = 50;
 
@@ -19,8 +20,7 @@ export const grepTool: ToolDef = {
   strict: true,
   readOnly: true,
   execute({ pattern, glob }: { pattern: string; glob?: string }) {
-    if (glob && glob.includes("..")) throw new Error(`glob escapes project root: "${glob}"`);
-    const files = [...globSync(glob || "**/*.ts", { exclude: (p: string) => p.includes("node_modules") })];
+    const files = globInJail(glob || "**/*.ts");
     const regex = new RegExp(pattern);
     const results: string[] = [];
 

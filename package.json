@@ -8,7 +8,8 @@
   "scripts": {
     "dev": "tsx src/tui.tsx",
     "dev:cli": "tsx src/cli.ts",
-    "typecheck": "tsc --noEmit"
+    "typecheck": "tsc --noEmit",
+    "test": "node --import tsx --test \"test/*.test.ts\""
   },
   "dependencies": {
     "@modelcontextprotocol/sdk": "^1.30.0",

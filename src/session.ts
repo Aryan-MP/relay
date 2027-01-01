@@ -1,17 +1,19 @@
-import { readFileSync, writeFileSync, mkdirSync, readdirSync, statSync } from "node:fs";
+import { readFileSync, renameSync, writeFileSync, mkdirSync, readdirSync, statSync } from "node:fs";
 import { join } from "node:path";
 
-const SESSIONS_DIR = join(process.cwd(), ".harness", "sessions");
+const sessionsDir = () => join(process.cwd(), ".harness", "sessions");
 
 export interface SessionFile {
   id: string;
   createdAt: string;
   updatedAt: string;
   history: unknown[];
+  /** Original items that compaction replaced with a summary, oldest first. */
+  compacted?: unknown[];
 }
 
 function ensureDir() {
-  mkdirSync(SESSIONS_DIR, { recursive: true });
+  mkdirSync(sessionsDir(), { recursive: true });
 }
 
 export function createSession(): SessionFile {
@@ -21,21 +23,30 @@ export function createSession(): SessionFile {
 
 export function findMostRecentSession(): SessionFile | null {
   ensureDir();
-  const files = readdirSync(SESSIONS_DIR).filter((f) => f.endsWith(".json"));
-  if (files.length === 0) return null;
-
+  const files = readdirSync(sessionsDir()).filter((f) => f.endsWith(".json"));
   const sorted = files
-    .map((f) => ({ f, mtime: statSync(join(SESSIONS_DIR, f)).mtimeMs }))
+    .map((f) => ({ f, mtime: statSync(join(sessionsDir(), f)).mtimeMs }))
     .sort((a, b) => b.mtime - a.mtime);
-  const newest = sorted[0]!.f;
 
-  return JSON.parse(readFileSync(join(SESSIONS_DIR, newest), "utf-8"));
+  // Skip a file that is damaged, so it can't block resuming an older one.
+  for (const { f } of sorted) {
+    try {
+      const session = JSON.parse(readFileSync(join(sessionsDir(), f), "utf-8"));
+      if (Array.isArray(session?.history)) return session;
+    } catch {
+      // Not valid JSON: try the next one.
+    }
+  }
+  return null;
 }
 
-// Called after every completed turn, not just on exit. A crash mid-session
-// still leaves the last finished turn recoverable on disk.
+// Called after every model response and its tool results, not just on exit,
+// so a crash loses at most the step in progress. Written to a temp file and
+// renamed: a crash while saving leaves the previous version intact.
 export function saveSession(session: SessionFile) {
   ensureDir();
   session.updatedAt = new Date().toISOString();
-  writeFileSync(join(SESSIONS_DIR, `${session.id}.json`), JSON.stringify(session, null, 2), "utf-8");
+  const path = join(sessionsDir(), `${session.id}.json`);
+  writeFileSync(`${path}.tmp`, JSON.stringify(session, null, 2), "utf-8");
+  renameSync(`${path}.tmp`, path);
 }

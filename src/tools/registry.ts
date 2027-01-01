@@ -10,10 +10,14 @@ const tools: ToolDef[] = [readFileTool, writeFileTool, editFileTool, globTool, g
 const byName = new Map(tools.map((t) => [t.name, t]));
 
 // Lets tools be added at runtime after being discovered from an external
-// source (an MCP server), not just the built-in list above.
-export function registerTool(tool: ToolDef) {
+// source (an MCP server), not just the built-in list above. Returns false if
+// the name is taken: an external tool must not replace a built-in one and
+// inherit the trust the user gave it.
+export function registerTool(tool: ToolDef): boolean {
+  if (byName.has(tool.name)) return false;
   tools.push(tool);
   byName.set(tool.name, tool);
+  return true;
 }
 
 export function listToolSchemas() {

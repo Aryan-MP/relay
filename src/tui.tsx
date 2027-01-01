@@ -132,7 +132,7 @@ function App() {
     setBusy(true);
     let accumulated = "";
 
-    await engine.sendMessage(
+    const turn = engine.sendMessage(
       text,
       (question) => new Promise((resolve) => setPending({ question, resolve })),
       {
@@ -157,6 +157,9 @@ function App() {
         },
       },
     );
+
+    // A failed request ends the turn, not the session.
+    await turn.catch((err: Error) => pushLine("error", err.message));
 
     if (accumulated) pushLine("assistant", accumulated);
     setLiveText("");

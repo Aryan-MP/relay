@@ -1,5 +1,14 @@
 import { globSync } from "node:fs";
 import type { ToolDef } from "./types.js";
+import { isInJail } from "./jail.js";
+
+// A pattern is not a plain path: absolute paths can hide in braces and
+// symlinks only show up in the matches. So ".." is rejected up front, and
+// every match goes through the same jail as read/write/edit.
+export function globInJail(pattern: string): string[] {
+  if (pattern.includes("..")) throw new Error(`pattern escapes project root: "${pattern}"`);
+  return [...globSync(pattern, { exclude: (p: string) => p.includes("node_modules") })].filter(isInJail);
+}
 
 export const globTool: ToolDef = {
   name: "glob_files",
@@ -15,11 +24,7 @@ export const globTool: ToolDef = {
   strict: true,
   readOnly: true,
   execute({ pattern }: { pattern: string }) {
-    // Simpler guard than the path jail used by read/write/edit: glob patterns
-    // aren't plain paths, so we just reject "..", rather than resolving and
-    // prefix-checking every match.
-    if (pattern.includes("..")) throw new Error(`pattern escapes project root: "${pattern}"`);
-    const matches = [...globSync(pattern, { exclude: (p: string) => p.includes("node_modules") })];
+    const matches = globInJail(pattern);
     return matches.length ? matches.join("\n") : "(no matches)";
   },
 };
