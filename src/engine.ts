@@ -1,5 +1,5 @@
 import OpenAI from "openai";
-import { join } from "node:path";
+import { fileURLToPath } from "node:url";
 import { listToolSchemas, executeTool, isReadOnly, registerTool } from "./tools/registry.js";
 import { loadMcpTools, type McpConnection } from "./tools/mcp.js";
 import { checkPermission, allowTool, type Asker } from "./permissions.js";
@@ -72,11 +72,13 @@ export class Engine {
   }
 
   async init(): Promise<string[]> {
-    const mcpServerPath = join(process.cwd(), "mcp-servers", "toy-server.ts");
+    // Relative to this file, not to the working directory: Relay must start in
+    // any project, and must not run a server that a project happens to contain.
+    const mcpServerPath = fileURLToPath(new URL("../mcp-servers/toy-server.ts", import.meta.url));
     this.mcpConnection = await loadMcpTools(process.execPath, [mcpServerPath]);
-    this.mcpConnection.tools.forEach(registerTool);
+    const added = this.mcpConnection.tools.filter(registerTool);
     this.tools = listToolSchemas();
-    return this.mcpConnection.tools.map((t) => t.name);
+    return added.map((t) => t.name);
   }
 
   async sendMessage(userText: string, ask: Asker, hooks: EngineHooks): Promise<void> {
@@ -85,8 +87,12 @@ export class Engine {
     while (true) {
       if (this.lastInputTokens > this.compactionThreshold) {
         const before = this.history.length;
-        this.history = await compactHistory(this.client, this.model, this.history as any[]);
-        hooks.onCompaction(before, this.history.length);
+        const { history, removed } = await compactHistory(this.client, this.model, this.history as any[]);
+        if (removed.length > 0) {
+          this.history = history;
+          this.session.compacted = [...(this.session.compacted ?? []), ...removed];
+          hooks.onCompaction(before, history.length);
+        }
       }
 
       const stream = this.client.responses.stream({ model: this.model, input: this.history as any, tools: this.tools as any });
@@ -105,10 +111,22 @@ export class Engine {
       this.history.push(...response.output.map(sanitizeForHistory));
 
       const calls = response.output.filter((item: any) => item.type === "function_call") as any[];
-      if (calls.length === 0) break;
+      if (calls.length === 0) {
+        this.save();
+        break;
+      }
 
       for (const call of calls) {
-        const args = JSON.parse(call.arguments);
+        let args: any;
+        try {
+          args = JSON.parse(call.arguments);
+        } catch {
+          // Every call needs an answer, or the API rejects the next request.
+          const output = "error: tool arguments were not valid JSON";
+          hooks.onToolResult(call.name, output);
+          this.history.push({ type: "function_call_output", call_id: call.call_id, output });
+          continue;
+        }
         const allowed = await checkPermission(ask, call.name, args, isReadOnly(call.name));
         if (!allowed) {
           hooks.onToolDenied(call.name);
@@ -124,8 +142,11 @@ export class Engine {
         hooks.onToolResult(call.name, result);
         this.history.push({ type: "function_call_output", call_id: call.call_id, output: result });
       }
+      this.save();
     }
+  }
 
+  private save() {
     this.session.history = this.history;
     saveSession(this.session);
   }

@@ -23,7 +23,7 @@ while (true) {
 
   let printedAssistantPrefix = false;
 
-  await engine.sendMessage(userText, rl.question.bind(rl), {
+  const turn = engine.sendMessage(userText, rl.question.bind(rl), {
     onTextDelta(delta) {
       if (!printedAssistantPrefix) {
         process.stdout.write("assistant> ");
@@ -47,6 +47,9 @@ while (true) {
       console.log(`  [compaction] history went from ${before} to ${after} item(s)`);
     },
   });
+
+  // A failed request ends the turn, not the session.
+  await turn.catch((err: Error) => console.log(`  [error] ${err.message}`));
 
   if (printedAssistantPrefix) process.stdout.write("\n\n");
 }
