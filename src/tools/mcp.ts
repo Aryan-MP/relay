@@ -11,7 +11,15 @@ export interface McpConnection {
   close(): Promise<void>;
 }
 
-export async function loadMcpTools(command: string, args: string[]): Promise<McpConnection> {
+// A call to a hung server must end at some point. This is also the SDK's own
+// default; it is set here so that it is visible and testable.
+const CALL_TIMEOUT_MS = 60_000;
+
+export async function loadMcpTools(
+  command: string,
+  args: string[],
+  callTimeoutMs = CALL_TIMEOUT_MS,
+): Promise<McpConnection> {
   const transport = new StdioClientTransport({ command, args });
   const client = new Client({ name: "harness", version: "1.0.0" });
   await client.connect(transport);
@@ -31,7 +39,9 @@ export async function loadMcpTools(command: string, args: string[]): Promise<Mcp
       // the same permission gate as our own mutating tools, hint or not.
       readOnly: false,
       async execute(callArgs: any) {
-        const result = await client.callTool({ name: tool.name, arguments: callArgs });
+        const result = await client.callTool({ name: tool.name, arguments: callArgs }, undefined, {
+          timeout: callTimeoutMs,
+        });
         const content = (result.content as any[]) ?? [];
         return content.map((c) => (c.type === "text" ? c.text : JSON.stringify(c))).join("\n") || "(no output)";
       },
