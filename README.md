@@ -116,7 +116,7 @@ A project can have its own `.relay/settings.json`, with `contextTokens` and `max
 - **The sandbox can read more than the project:** system files, installed tools, and other folders outside your home folder.
 - **On macOS, a command can read the environment that other programs were started with**, Relay's included. No sandbox rule I tried prevents it. So keep the key in `~/.relay/env`; Relay warns you if it finds it in the environment.
 - **On macOS, a program can outlive its command** if it sets out to hide. It stays in the sandbox.
-- **On Linux, the protection for names such as `.vscode` covers the top folder of the project.** On macOS it covers all folders.
+- **On Linux, a command can create files such as `.vscode/tasks.json` in a subfolder**, or a new repository. What is there when Relay starts is protected, up to six folders deep. On macOS all of it is.
 - **Commands can't commit**, because `.git` is read-only for them. That part is yours.
 - **MCP servers run outside the sandbox**, as you. Only add servers you trust.
 - **After `kill -9`, a running command goes on by itself**, inside the sandbox. Ctrl-C and a normal stop do end it.

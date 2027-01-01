@@ -19,6 +19,18 @@ export interface Sandbox {
 // On Linux the sandbox starts a helper program of its own, which is often installed in the home folder.
 const HELPERS = fileURLToPath(new URL("../vendor", import.meta.resolve("@anthropic-ai/sandbox-runtime")));
 
+/** The same names in subfolders. macOS forbids them by pattern. Linux can only forbid what is there now. */
+function deeperDown(root: string): string[] {
+  const names = [".git", ...RUNS_ELSEWHERE];
+  if (process.platform === "darwin") return names.flatMap((name) => [join(root, "**", name), join(root, "**", name, "**")]);
+  const wanted = names.flatMap((name) => ["-o", "-name", name]).slice(1);
+  const found = spawnSync("find", [root, "-mindepth", "2", "-maxdepth", "6", "-name", "node_modules", "-prune", "-o", "(", ...wanted, ")", "-print0", "-prune"], {
+    encoding: "utf-8",
+    maxBuffer: 16 * 1024 * 1024,
+  });
+  return found.stdout.split("\0").filter(Boolean);
+}
+
 const quote = (s: string) => `'${s.replaceAll("'", `'\\''`)}'`;
 
 /**
@@ -51,8 +63,7 @@ export async function startSandbox(root: string, settings: Settings["sandbox"]):
         denyWrite: [
           // All of .git: a hook, a config or one small pointer file is enough to run code at your next "git status".
           ...[".relay", ".git", ...RUNS_ELSEWHERE].map((path) => join(root, path)),
-          // The same names deeper down. Only macOS can forbid a name that doesn't exist yet.
-          ...(process.platform === "darwin" ? [".git", ...RUNS_ELSEWHERE].flatMap((name) => [join(root, "**", name), join(root, "**", name, "**")]) : []),
+          ...deeperDown(root),
         ],
       },
       // Not in denyRead: allowing the project would open them again.
